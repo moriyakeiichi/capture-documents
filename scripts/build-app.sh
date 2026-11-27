@@ -1,0 +1,47 @@
+#!/bin/bash
+# CaptureDocuments.app を組み立てるスクリプト
+#   ./scripts/build-app.sh           → build/CaptureDocuments.app を作る
+#   ./scripts/build-app.sh install   → さらに ~/Applications にコピーする
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+APP_NAME="CaptureDocuments"
+APP="build/${APP_NAME}.app"
+
+echo "▶ ビルド中…"
+swift build -c release
+BIN_DIR="$(swift build -c release --show-bin-path)"
+
+echo "▶ アプリにまとめています…"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
+cp Resources/Info.plist "$APP/Contents/Info.plist"
+
+# 署名。開発用の証明書があればそれを使う（再ビルドしても許可が消えにくい）
+IDENTITY="${CODESIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Apple Development|Developer ID Application/ { print $2; exit }')"
+fi
+
+if [ -n "$IDENTITY" ]; then
+  echo "▶ 署名: $IDENTITY"
+  codesign --force --sign "$IDENTITY" "$APP"
+else
+  echo "▶ 開発用の証明書が見つからないため、簡易署名にします"
+  echo "  （この場合、作り直すたびに「画面収録」「アクセシビリティ」の許可をやり直す必要があります）"
+  codesign --force --sign - "$APP"
+fi
+
+if [ "${1:-}" = "install" ]; then
+  mkdir -p "$HOME/Applications"
+  rm -rf "$HOME/Applications/${APP_NAME}.app"
+  cp -R "$APP" "$HOME/Applications/"
+  echo "✅ ~/Applications/${APP_NAME}.app にインストールしました"
+  open -R "$HOME/Applications/${APP_NAME}.app"
+else
+  echo "✅ できました: $APP"
+  open -R "$APP"
+fi
