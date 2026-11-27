@@ -25,7 +25,9 @@
 ## 必要なもの
 
 - macOS 14（Sonoma）以降。Apple Silicon の Mac で開発・動作確認する想定です
-- Xcode（App Store から無料で入手）。ターミナルで `xcode-select -p` を実行してパスが表示されれば入っています
+- Xcode（App Store から無料で入手）、または Command Line Tools（`xcode-select --install` で入る）
+  - Command Line Tools だけの場合、最新の SDK では SwiftUI のマクロが展開できずにビルドが失敗することがあります。`build-app.sh` はそのとき自動で古い SDK に切り替えて再ビルドします
+  - Xcode を入れておくと、開発用の証明書を作れるので、作り直しても許可が消えにくくなります（下の「署名について」）
 
 ## アプリの作り方
 

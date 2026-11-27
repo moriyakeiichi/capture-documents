@@ -10,7 +10,27 @@ APP_NAME="CaptureDocuments"
 APP="build/${APP_NAME}.app"
 
 echo "▶ ビルド中…"
-swift build -c release
+if ! swift build -c release; then
+  # Xcode がなく Command Line Tools だけの場合、最新の SDK では SwiftUI のマクロ
+  # （@State など）を展開できずに失敗することがある。古い SDK で順に試す
+  CLT_SDKS="/Library/Developer/CommandLineTools/SDKs"
+  if [ -n "${SDKROOT:-}" ] || [ ! -d "$CLT_SDKS" ] || xcodebuild -version >/dev/null 2>&1; then
+    exit 1
+  fi
+  BUILT=""
+  for sdk in $(ls -d "$CLT_SDKS"/MacOSX[0-9]*.sdk 2>/dev/null | sort -V -r); do
+    echo "▶ SDK を変えて再ビルド: $(basename "$sdk")"
+    if SDKROOT="$sdk" swift build -c release; then
+      export SDKROOT="$sdk"
+      BUILT=1
+      break
+    fi
+  done
+  if [ -z "$BUILT" ]; then
+    echo "❌ ビルドできませんでした。Xcode をインストールすると解決する場合があります"
+    exit 1
+  fi
+fi
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
 echo "▶ アプリにまとめています…"
