@@ -16,6 +16,7 @@ struct ContentView: View {
     @AppStorage("pageLimit") private var pageLimit = 300
     @AppStorage("autoStop") private var autoStop = true
     @AppStorage("imageFormat") private var formatRaw = ImageFormat.jpeg.rawValue
+    @AppStorage("ocrEnabled") private var ocrEnabled = true
 
     @State private var showEditor = false
     @State private var confirmDiscard = false
@@ -104,12 +105,15 @@ struct ContentView: View {
                 }
             }
 
-            Section("5. 画質") {
+            Section("5. 画質と文字認識") {
                 Picker("保存形式", selection: $formatRaw) {
                     ForEach(ImageFormat.allCases) { f in
                         Text(f.label).tag(f.rawValue)
                     }
                 }
+                Toggle("PDFに書き出すときに文字認識（OCR）をかける", isOn: $ocrEnabled)
+                Text("見た目はそのままで、文字の検索やコピーができるPDFになります。1ページあたり1秒前後かかります。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("撮影") {
@@ -196,7 +200,7 @@ struct ContentView: View {
 
         if !engine.isRunning && !engine.pageFiles.isEmpty {
             HStack {
-                Button(engine.isExporting ? "書き出し中…" : "PDFに書き出す…") { exportPDF() }
+                Button(exportButtonTitle) { exportPDF() }
                     .disabled(engine.isExporting)
                 Button("最後のページを削除") { engine.removeLastPage() }
                     .disabled(engine.isExporting)
@@ -208,6 +212,14 @@ struct ContentView: View {
         if let m = exportMessage {
             Text(m).font(.caption)
         }
+    }
+
+    private var exportButtonTitle: String {
+        guard engine.isExporting else { return "PDFに書き出す…" }
+        if let p = engine.exportProgress, p.total > 0 {
+            return "書き出し中… \(p.done) / \(p.total)"
+        }
+        return "書き出し中…"
     }
 
     private var statusText: (text: String, color: Color)? {
@@ -273,7 +285,7 @@ struct ContentView: View {
 
         Task {
             do {
-                try await engine.exportPDF(to: url)
+                try await engine.exportPDF(to: url, ocr: ocrEnabled)
                 exportMessage = "書き出しました: \(url.lastPathComponent)（\(engine.pageFiles.count)ページ）"
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {

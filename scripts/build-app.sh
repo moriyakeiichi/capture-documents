@@ -9,6 +9,17 @@ cd "$(dirname "$0")/.."
 APP_NAME="CaptureDocuments"
 APP="build/${APP_NAME}.app"
 
+# Xcode があれば、xcode-select の設定に関係なく Xcode のツールと SDK を使う
+if [ -z "${DEVELOPER_DIR:-}" ] && xcode-select -p 2>/dev/null | grep -q CommandLineTools; then
+  for xc in /Applications/Xcode.app /Applications/Xcode-beta.app; do
+    if [ -d "$xc/Contents/Developer" ]; then
+      export DEVELOPER_DIR="$xc/Contents/Developer"
+      echo "▶ Xcode を使います: $xc"
+      break
+    fi
+  done
+fi
+
 echo "▶ ビルド中…"
 if ! swift build -c release; then
   # Xcode がなく Command Line Tools だけの場合、最新の SDK では SwiftUI のマクロ

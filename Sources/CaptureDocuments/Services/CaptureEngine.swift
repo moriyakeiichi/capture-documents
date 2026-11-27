@@ -46,6 +46,8 @@ final class CaptureEngine: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isRunning = false
     @Published private(set) var isExporting = false
+    /// 書き出しの進み具合（終わったページ数, 全ページ数）
+    @Published private(set) var exportProgress: (done: Int, total: Int)?
     @Published private(set) var pageFiles: [URL] = []
     @Published private(set) var lastImage: NSImage?
     /// 撮影後、まだ PDF に書き出していない
@@ -88,13 +90,19 @@ final class CaptureEngine: ObservableObject {
         }
     }
 
-    func exportPDF(to url: URL) async throws {
+    func exportPDF(to url: URL, ocr: Bool) async throws {
         isExporting = true
-        defer { isExporting = false }
+        exportProgress = (0, pageFiles.count)
+        defer {
+            isExporting = false
+            exportProgress = nil
+        }
         let files = pageFiles
         let scale = pointScale
-        try await Task.detached(priority: .userInitiated) {
-            try PDFExporter.export(pages: files, scale: scale, to: url)
+        try await Task.detached(priority: .userInitiated) { [weak self] in
+            try PDFExporter.export(pages: files, scale: scale, to: url, ocr: ocr) { done, total in
+                Task { @MainActor in self?.exportProgress = (done, total) }
+            }
         }.value
         hasUnsavedPages = false
     }

@@ -15,15 +15,25 @@ enum PDFExportError: LocalizedError {
 
 /// 撮影した画像を 1 ページずつ並べて PDF にする
 enum PDFExporter {
-    /// - Parameter scale: Retina 倍率。画面上の大きさ（ポイント）をそのままページの大きさにする
-    static func export(pages: [URL], scale: CGFloat, to url: URL) throws {
+    /// - Parameters:
+    ///   - scale: Retina 倍率。画面上の大きさ（ポイント）をそのままページの大きさにする
+    ///   - ocr: true なら文字認識をかけ、見えないテキストを重ねる（検索・コピーできる PDF になる）
+    ///   - progress: 1 ページ終わるごとに（終わったページ数, 全ページ数）で呼ばれる
+    static func export(
+        pages: [URL],
+        scale: CGFloat,
+        to url: URL,
+        ocr: Bool = false,
+        progress: (@Sendable (Int, Int) -> Void)? = nil
+    ) throws {
         guard !pages.isEmpty else { throw PDFExportError.noPages }
         let info: [CFString: Any] = [kCGPDFContextCreator: "CaptureDocuments"]
         guard let ctx = CGContext(url as CFURL, mediaBox: nil, info as CFDictionary) else {
             throw PDFExportError.cannotCreate
         }
 
-        for pageURL in pages {
+        for (index, pageURL) in pages.enumerated() {
+            defer { progress?(index + 1, pages.count) }
             autoreleasepool {
                 guard let provider = CGDataProvider(url: pageURL as CFURL) else { return }
                 let image: CGImage?
@@ -38,6 +48,9 @@ enum PDFExporter {
                 var box = CGRect(x: 0, y: 0, width: CGFloat(img.width) / s, height: CGFloat(img.height) / s)
                 ctx.beginPage(mediaBox: &box)
                 ctx.draw(img, in: box)
+                if ocr, let lines = try? OCR.recognize(img), !lines.isEmpty {
+                    InvisibleTextLayer.draw(lines, in: ctx, pageRect: box)
+                }
                 ctx.endPage()
             }
         }
