@@ -25,7 +25,7 @@ enum PDFExporter {
         to url: URL,
         ocr: Bool = false,
         progress: (@Sendable (Int, Int) -> Void)? = nil
-    ) throws {
+    ) async throws {
         guard !pages.isEmpty else { throw PDFExportError.noPages }
         let info: [CFString: Any] = [kCGPDFContextCreator: "CaptureDocuments"]
         guard let ctx = CGContext(url as CFURL, mediaBox: nil, info as CFDictionary) else {
@@ -34,26 +34,28 @@ enum PDFExporter {
 
         for (index, pageURL) in pages.enumerated() {
             defer { progress?(index + 1, pages.count) }
+            guard let img = loadImage(pageURL) else { continue }
+            let lines = ocr ? await OCR.recognize(img) : []
             autoreleasepool {
-                guard let provider = CGDataProvider(url: pageURL as CFURL) else { return }
-                let image: CGImage?
-                if pageURL.pathExtension.lowercased() == "jpg" {
-                    // JPEG はデータをそのまま PDF に埋め込む（再圧縮しない）
-                    image = CGImage(jpegDataProviderSource: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-                } else {
-                    image = CGImage(pngDataProviderSource: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-                }
-                guard let img = image else { return }
                 let s = max(scale, 1)
                 var box = CGRect(x: 0, y: 0, width: CGFloat(img.width) / s, height: CGFloat(img.height) / s)
                 ctx.beginPage(mediaBox: &box)
                 ctx.draw(img, in: box)
-                if ocr, let lines = try? OCR.recognize(img), !lines.isEmpty {
+                if !lines.isEmpty {
                     InvisibleTextLayer.draw(lines, in: ctx, pageRect: box)
                 }
                 ctx.endPage()
             }
         }
         ctx.closePDF()
+    }
+
+    private static func loadImage(_ url: URL) -> CGImage? {
+        guard let provider = CGDataProvider(url: url as CFURL) else { return nil }
+        if url.pathExtension.lowercased() == "jpg" {
+            // JPEG はデータをそのまま PDF に埋め込む（再圧縮しない）
+            return CGImage(jpegDataProviderSource: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        }
+        return CGImage(pngDataProviderSource: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 }

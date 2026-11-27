@@ -11,7 +11,32 @@ enum OCR {
         var box: CGRect
     }
 
-    static func recognize(_ image: CGImage) throws -> [Line] {
+    /// 読み取れなかったときは空の配列を返す
+    static func recognize(_ image: CGImage) async -> [Line] {
+        if #available(macOS 15.0, *) {
+            // macOS 15 以降の新しい文字認識。日本語の縦書きも読める
+            return (try? await recognizeModern(image)) ?? []
+        }
+        // macOS 14：従来の文字認識（縦書きはほとんど読めない）
+        return (try? recognizeLegacy(image)) ?? []
+    }
+
+    @available(macOS 15.0, *)
+    private static func recognizeModern(_ image: CGImage) async throws -> [Line] {
+        var request = RecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = [Locale.Language(identifier: "ja-JP"), Locale.Language(identifier: "en-US")]
+        let observations = try await request.perform(on: image)
+        return observations.compactMap { observation in
+            guard let best = observation.topCandidates(1).first else { return nil }
+            let text = best.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return Line(text: text, box: observation.boundingBox.cgRect)
+        }
+    }
+
+    private static func recognizeLegacy(_ image: CGImage) throws -> [Line] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
@@ -71,20 +96,23 @@ enum InvisibleTextLayer {
         ctx.restoreGState()
     }
 
-    /// 縦書き：1文字ずつ上から下へ並べる
+    /// 縦書き：1 行を 90° 回して上から下へ書く。
+    /// 1 文字ずつ置くと検索やコピーで文字がばらばらになるため、行ごとにまとめる
     private static func drawVertical(_ text: String, in box: CGRect, ctx: CGContext) {
-        let chars = Array(text)
-        let cell = box.height / CGFloat(chars.count)
-        let fontSize = min(cell, box.width) * 0.9
-        for (i, ch) in chars.enumerated() {
-            let line = makeLine(String(ch), size: fontSize)
-            let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            let x = box.midX - w / 2
-            let y = box.maxY - cell * CGFloat(i + 1) + (cell - fontSize) / 2
-            ctx.textMatrix = .identity
-            ctx.textPosition = CGPoint(x: x, y: y)
-            CTLineDraw(line, ctx)
-        }
+        let fontSize = box.width * 0.85
+        let line = makeLine(text, size: fontSize)
+        let length = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        guard length > 0 else { return }
+
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        // 枠の上端から下へ向かって書く（文字の下側が枠の左に来る）
+        ctx.translateBy(x: box.minX + box.width * 0.15, y: box.maxY)
+        ctx.rotate(by: -.pi / 2)
+        ctx.scaleBy(x: box.height / length, y: 1)
+        ctx.textPosition = .zero
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
     }
 
     private static func makeLine(_ text: String, size: CGFloat) -> CTLine {

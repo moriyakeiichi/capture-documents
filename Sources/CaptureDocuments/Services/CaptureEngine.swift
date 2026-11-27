@@ -99,10 +99,15 @@ final class CaptureEngine: ObservableObject {
         }
         let files = pageFiles
         let scale = pointScale
-        try await Task.detached(priority: .userInitiated) { [weak self] in
-            try PDFExporter.export(pages: files, scale: scale, to: url, ocr: ocr) { done, total in
-                Task { @MainActor in self?.exportProgress = (done, total) }
+        let report: @Sendable (Int, Int) -> Void = { [weak self] done, total in
+            Task { @MainActor in
+                // 書き出しが終わった後に届いた進み具合は捨てる
+                guard let self, self.isExporting else { return }
+                self.exportProgress = (done, total)
             }
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try await PDFExporter.export(pages: files, scale: scale, to: url, ocr: ocr, progress: report)
         }.value
         hasUnsavedPages = false
     }
