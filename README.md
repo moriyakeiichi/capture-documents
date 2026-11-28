@@ -39,9 +39,13 @@
 
 `~/Applications` に配置するには `./scripts/build-app.sh install` を実行します。Finderでは「ページ自動キャプチャ」と表示されます。
 
-### 署名について
+### 更新時に撮影の許可を引き継ぐ
 
-スクリプトは、Mac に開発用の証明書（Apple Development）があればそれで署名します。ない場合は簡易署名になり、**アプリを作り直すたびに「画面収録」と「アクセシビリティ」の許可をやり直す**必要があります。Xcode の「設定 → Accounts」に Apple ID を登録すると、無料で開発用の証明書が作れます。
+このMacで使い続ける場合は、Xcode の「設定 → Accounts（Apple Accounts）」に Apple Account を追加します。チームを選び、「Manage Certificates…」の「＋」から **Apple Development** を作成します。個人の Mac で試す場合は Personal Team を使えます。 [Apple の証明書作成手順](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates) · [Personal Team の案内](https://developer.apple.com/help/account/basics/about-your-developer-account/)
+
+`./scripts/build-app.sh install` で証明書で署名した版に切り替えたら、画面収録とアクセシビリティを一度許可します。以降の更新では、ビルドスクリプトがインストール済みの版と同じ証明書を優先し、新版がその署名要件を満たすか確認します。簡易署名の版では、ビルドごとに識別条件が変わります。 [macOS のコード署名要件](https://developer.apple.com/documentation/Technotes/tn3127-inside-code-signing-requirements)
+
+証明書を明示的に選ぶには `CODESIGN_IDENTITY` に証明書名かフィンガープリントを指定します。意図的に別の署名へ移行する場合は `CODESIGN_ALLOW_IDENTITY_CHANGE=1` を指定してインストールし、新しい署名に対して許可を設定します。
 
 ## 初回だけ必要な許可
 
