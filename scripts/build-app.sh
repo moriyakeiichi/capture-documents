@@ -45,21 +45,21 @@ fi
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
 echo "▶ アプリにまとめています…"
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
-cp Resources/Info.plist "$APP/Contents/Info.plist"
+STAGING="$(mktemp -d "${TMPDIR:-/tmp}/capture-documents.XXXXXX")"
+trap 'rm -rf "$STAGING"' EXIT
+STAGED_APP="$STAGING/${APP_NAME}.app"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
+cp -X "$BIN_DIR/$APP_NAME" "$STAGED_APP/Contents/MacOS/$APP_NAME"
+cp -X Resources/Info.plist "$STAGED_APP/Contents/Info.plist"
 
-ICON_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/capture-documents-icon.XXXXXX")"
-trap 'rm -rf "$ICON_BUILD"' EXIT
-ICONSET="$ICON_BUILD/AppIcon.iconset"
+ICONSET="$STAGING/AppIcon.iconset"
 mkdir "$ICONSET"
 for size in 16 32 128 256 512; do
   double=$((size * 2))
   sips -z "$size" "$size" Resources/AppIcon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
   sips -z "$double" "$double" Resources/AppIcon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil --convert icns --output "$APP/Contents/Resources/AppIcon.icns" "$ICONSET"
+iconutil --convert icns --output "$STAGED_APP/Contents/Resources/AppIcon.icns" "$ICONSET"
 
 # 署名。開発用の証明書があればそれを使う（再ビルドしても許可が消えにくい）
 IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -70,19 +70,23 @@ fi
 
 if [ -n "$IDENTITY" ]; then
   echo "▶ 署名: $IDENTITY"
-  codesign --force --sign "$IDENTITY" "$APP"
+  codesign --force --sign "$IDENTITY" "$STAGED_APP"
 else
   echo "▶ 開発用の証明書が見つからないため、簡易署名にします"
   echo "  （この場合、作り直すたびに「画面収録」「アクセシビリティ」の許可をやり直す必要があります）"
-  codesign --force --sign - "$APP"
+  codesign --force --sign - "$STAGED_APP"
 fi
-codesign --verify --strict "$APP"
+codesign --verify --strict "$STAGED_APP"
 
 if [ "${1:-}" = "install" ]; then
   mkdir -p "$HOME/Applications"
   rm -rf "$HOME/Applications/${APP_NAME}.app"
-  cp -R "$APP" "$HOME/Applications/"
+  cp -R "$STAGED_APP" "$HOME/Applications/"
   echo "✅ ~/Applications/${APP_NAME}.app にインストールしました"
-else
-  echo "✅ できました: $APP"
 fi
+
+# Finder や同期サービスによる属性の付与を避け、署名は一時フォルダで済ませる。
+mkdir -p build
+rm -rf "$APP"
+mv "$STAGED_APP" "$APP"
+echo "✅ できました: $APP"

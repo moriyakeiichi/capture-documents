@@ -113,8 +113,8 @@ final class CaptureEngine: ObservableObject {
             returnToApp(from: targetPID)
         }
 
-        let capturer = try await ScreenCapturer(selection: selection)
         try await prepareTarget(targetPID)
+        let capturer = try await ScreenCapturer(selection: selection, targetPID: targetPID)
         let image = try await capture(using: capturer, targetPID: targetPID)
         guard let thumb = ImageCompare.thumbnail(image) else { throw EngineError.imageProcessing }
         guard !ImageCompare.isBlack(thumb) else { throw EngineError.blackImage }
@@ -157,8 +157,8 @@ final class CaptureEngine: ObservableObject {
 
         var capturedCount = 0
         do {
-            let capturer = try await ScreenCapturer(selection: s.selection)
             try await prepareTarget(s.targetPID)
+            let capturer = try await ScreenCapturer(selection: s.selection, targetPID: s.targetPID)
             let dir = try makeWorkDirectory()
             defer {
                 if capturedCount == 0 { try? FileManager.default.removeItem(at: dir) }
