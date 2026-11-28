@@ -11,8 +11,8 @@ enum ImageFormat: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .jpeg: return "標準（JPEG・ファイルが軽い）"
-        case .png: return "高画質（PNG・ファイルが重い）"
+        case .jpeg: return "JPEG"
+        case .png: return "PNG"
         }
     }
 

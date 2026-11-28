@@ -4,11 +4,14 @@ import ScreenCaptureKit
 
 enum CaptureError: LocalizedError {
     case displayNotFound
+    case regionOutsideDisplay
 
     var errorDescription: String? {
         switch self {
         case .displayNotFound:
             return "選んだ範囲のディスプレイが見つかりません。範囲を選び直してください。"
+        case .regionOutsideDisplay:
+            return "選んだ範囲がディスプレイからはみ出しています。範囲を選び直してください。"
         }
     }
 }
@@ -23,12 +26,15 @@ final class ScreenCapturer {
         guard let display = content.displays.first(where: { $0.displayID == selection.displayID }) else {
             throw CaptureError.displayNotFound
         }
+        let rect = selection.displayRect
+        let displayBounds = CGRect(x: 0, y: 0, width: display.width, height: display.height)
+        guard !rect.isEmpty, displayBounds.contains(rect) else { throw CaptureError.regionOutsideDisplay }
+
         let myPID = ProcessInfo.processInfo.processIdentifier
         let mine = content.applications.filter { $0.processID == myPID }
         filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
 
         let config = SCStreamConfiguration()
-        let rect = selection.displayRect
         config.sourceRect = rect
         config.width = Int((rect.width * selection.scale).rounded())
         config.height = Int((rect.height * selection.scale).rounded())

@@ -10,8 +10,10 @@ struct CaptureDocumentsApp: App {
         Window("ページ自動キャプチャ", id: "main") {
             ContentView()
                 .environmentObject(store)
-                .frame(minWidth: 540, minHeight: 680)
+                .frame(minWidth: 800, minHeight: 570)
         }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1040, height: 700)
         .windowResizability(.contentMinSize)
     }
 }

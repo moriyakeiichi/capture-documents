@@ -21,6 +21,7 @@ final class PresetStore: ObservableObject {
             presets = list
         } else {
             presets = PagePreset.defaults
+            if !FileManager.default.fileExists(atPath: fileURL.path) { save() }
         }
     }
 

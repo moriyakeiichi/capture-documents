@@ -15,6 +15,17 @@ struct PagePreset: Identifiable, Codable, Hashable {
     var delay: Double = 1.0
 
     var keyDisplay: String { modifiers.symbols + keyLabel }
+    var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "無題のプリセット" : trimmed
+    }
+
+    static let delayRange = 0.2...5.0
+
+    var validDelay: Double {
+        guard delay.isFinite else { return 1.0 }
+        return min(max(delay, Self.delayRange.lowerBound), Self.delayRange.upperBound)
+    }
 
     static let defaults: [PagePreset] = [
         PagePreset(name: "Kindle 縦書き・マンガ（← で次へ）", keyCode: 123, keyLabel: "←", delay: 1.2),

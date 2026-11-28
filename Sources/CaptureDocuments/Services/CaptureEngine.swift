@@ -17,17 +17,23 @@ enum EngineError: LocalizedError {
     case targetNotFront
     case blackImage
     case imageProcessing
+    case keyEventCreation
+    case busy
 
     var errorDescription: String? {
         switch self {
         case .targetGone:
             return "対象アプリが終了しました。"
         case .targetNotFront:
-            return "対象アプリを前面に出せませんでした。撮影中はほかのアプリを触らないでください。"
+            return "対象アプリが前面にありません。書類を表示し、撮影をやり直してください。"
         case .blackImage:
             return "真っ黒な画像しか撮れませんでした。対象アプリが画面収録を禁止しているか、このアプリに「画面収録」の許可がありません。"
         case .imageProcessing:
             return "画像の処理に失敗しました。"
+        case .keyEventCreation:
+            return "ページ送りのキーを送信できませんでした。"
+        case .busy:
+            return "実行中の処理が終わってから、もう一度お試しください。"
         }
     }
 }
@@ -45,16 +51,17 @@ final class CaptureEngine: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isRunning = false
+    @Published private(set) var isTesting = false
     @Published private(set) var isExporting = false
     /// 書き出しの進み具合（終わったページ数, 全ページ数）
     @Published private(set) var exportProgress: (done: Int, total: Int)?
     @Published private(set) var pageFiles: [URL] = []
-    @Published private(set) var lastImage: NSImage?
-    /// 撮影後、まだ PDF に書き出していない
-    @Published private(set) var hasUnsavedPages = false
+    @Published private(set) var excludedPages: Set<URL> = []
+    @Published private(set) var exportedPDF: URL?
 
-    private(set) var pointScale: CGFloat = 2
-    private(set) var workDirectory: URL?
+    private var exportedPages: [URL] = []
+    private var pointScale: CGFloat = 2
+    private var workDirectory: URL?
 
     private var task: Task<Void, Never>?
     private var escMonitor: Any?
@@ -62,9 +69,18 @@ final class CaptureEngine: ObservableObject {
     /// 念のための上限
     static let hardLimit = 3000
 
+    var isBusy: Bool { isRunning || isTesting || isExporting }
+    var includedPageCount: Int { pageFiles.count - excludedPages.count }
+    var hasUnsavedPages: Bool { !pageFiles.isEmpty && !matchesExport }
+    var currentPDF: URL? { matchesExport ? exportedPDF : nil }
+
+    private var pagesToExport: [URL] { pageFiles.filter { !excludedPages.contains($0) } }
+    private var matchesExport: Bool { exportedPDF != nil && exportedPages == pagesToExport }
+
     func start(_ settings: CaptureSettings) {
-        guard task == nil else { return }
+        guard !isBusy, task == nil else { return }
         isRunning = true
+        phase = .preparing
         task = Task { [weak self] in
             await self?.run(settings)
         }
@@ -74,13 +90,12 @@ final class CaptureEngine: ObservableObject {
         task?.cancel()
     }
 
-    func removeLastPage() {
-        guard let last = pageFiles.popLast() else { return }
-        try? FileManager.default.removeItem(at: last)
-        if let prev = pageFiles.last {
-            lastImage = NSImage(contentsOf: prev)
+    func setIncluded(_ included: Bool, page: URL) {
+        guard !isBusy, pageFiles.contains(page) else { return }
+        if included {
+            excludedPages.remove(page)
         } else {
-            lastImage = nil
+            excludedPages.insert(page)
         }
     }
 
@@ -90,63 +105,75 @@ final class CaptureEngine: ObservableObject {
         }
     }
 
+    func testCapture(selection: RegionSelection, targetPID: pid_t) async throws -> NSImage {
+        guard !isBusy else { throw EngineError.busy }
+        isTesting = true
+        defer {
+            isTesting = false
+            returnToApp(from: targetPID)
+        }
+
+        let capturer = try await ScreenCapturer(selection: selection)
+        try await prepareTarget(targetPID)
+        let image = try await capture(using: capturer, targetPID: targetPID)
+        guard let thumb = ImageCompare.thumbnail(image) else { throw EngineError.imageProcessing }
+        guard !ImageCompare.isBlack(thumb) else { throw EngineError.blackImage }
+        return NSImage(cgImage: image, size: .zero)
+    }
+
     func exportPDF(to url: URL, ocr: Bool) async throws {
+        guard !isBusy else { throw EngineError.busy }
+        let files = pagesToExport
+        let scale = pointScale
         isExporting = true
-        exportProgress = (0, pageFiles.count)
+        exportProgress = (0, files.count)
         defer {
             isExporting = false
             exportProgress = nil
         }
-        let files = pageFiles
-        let scale = pointScale
-        let report: @Sendable (Int, Int) -> Void = { [weak self] done, total in
-            Task { @MainActor in
-                // 書き出しが終わった後に届いた進み具合は捨てる
-                guard let self, self.isExporting else { return }
-                self.exportProgress = (done, total)
-            }
+        let report: @Sendable (Int, Int) async -> Void = { [weak self] done, total in
+            await self?.updateExportProgress(done: done, total: total)
         }
         try await Task.detached(priority: .userInitiated) {
             try await PDFExporter.export(pages: files, scale: scale, to: url, ocr: ocr, progress: report)
         }.value
-        hasUnsavedPages = false
+        exportedPages = files
+        exportedPDF = url
     }
 
-    // MARK: - 撮影ループ
+    private func updateExportProgress(done: Int, total: Int) {
+        exportProgress = (done, total)
+    }
 
     private func run(_ s: CaptureSettings) async {
-        phase = .preparing
-        pageFiles = []
-        lastImage = nil
-        hasUnsavedPages = false
-        pointScale = s.selection.scale
         installEscMonitor()
 
         defer {
             removeEscMonitor()
             task = nil
             isRunning = false
-            NSApp.activate()
+            returnToApp(from: s.targetPID)
         }
 
+        var capturedCount = 0
         do {
-            let dir = try makeWorkDirectory()
-            workDirectory = dir
             let capturer = try await ScreenCapturer(selection: s.selection)
+            try await prepareTarget(s.targetPID)
+            let dir = try makeWorkDirectory()
+            defer {
+                if capturedCount == 0 { try? FileManager.default.removeItem(at: dir) }
+            }
 
-            try await bringTargetToFront(s.targetPID)
-            try await sleep(0.8)
             phase = .running
 
             var previous: [UInt8]?
             var sameStreak = 0
 
             while true {
-                try Task.checkCancellation()
-                let image = try await capturer.capture()
+                let image = try await capture(using: capturer, targetPID: s.targetPID)
                 guard let thumb = ImageCompare.thumbnail(image) else { throw EngineError.imageProcessing }
 
-                if pageFiles.isEmpty, ImageCompare.isBlack(thumb) {
+                if capturedCount == 0, ImageCompare.isBlack(thumb) {
                     throw EngineError.blackImage
                 }
 
@@ -155,12 +182,12 @@ final class CaptureEngine: ObservableObject {
                     switch sameStreak {
                     case 1:
                         // 描画が遅れているだけかもしれないので、もう少し待って撮り直す
-                        try await sleep(s.preset.delay)
+                        try await sleep(s.preset.validDelay)
                     case 2:
                         // キーを取りこぼしたかもしれないので、もう一度だけ押す
                         try await turnPage(s)
                     default:
-                        phase = .finished("最後のページに到達したので止めました（\(pageFiles.count)ページ）")
+                        phase = .finished("同じ画面が続いたため停止しました。")
                         return
                     }
                     continue
@@ -169,46 +196,78 @@ final class CaptureEngine: ObservableObject {
                 sameStreak = 0
                 previous = thumb
 
-                let name = String(format: "page-%04d.%@", pageFiles.count + 1, s.format.fileExtension)
+                let name = String(format: "page-%04d.%@", capturedCount + 1, s.format.fileExtension)
                 let url = dir.appendingPathComponent(name)
-                try ImageWriter.write(image, to: url, format: s.format)
-                pageFiles.append(url)
-                hasUnsavedPages = true
-                lastImage = NSImage(cgImage: image, size: .zero)
+                try await Task.detached(priority: .userInitiated) {
+                    try ImageWriter.write(image, to: url, format: s.format)
+                }.value
+                if capturedCount == 0 {
+                    workDirectory = dir
+                    pointScale = s.selection.scale
+                    exportedPDF = nil
+                    exportedPages = []
+                    excludedPages = []
+                    pageFiles = [url]
+                } else {
+                    pageFiles.append(url)
+                }
+                capturedCount += 1
 
-                if let limit = s.pageLimit, pageFiles.count >= limit {
-                    phase = .finished("指定の\(limit)ページを撮影しました")
+                if let limit = s.pageLimit, capturedCount >= limit {
+                    phase = .finished("指定した\(limit)ページを撮影しました。")
                     return
                 }
-                if pageFiles.count >= Self.hardLimit {
-                    phase = .finished("上限の\(Self.hardLimit)ページに達したので止めました")
+                if capturedCount >= Self.hardLimit {
+                    phase = .finished("上限の\(Self.hardLimit)ページに達したため停止しました。")
                     return
                 }
 
                 try await turnPage(s)
             }
         } catch is CancellationError {
-            phase = .finished("途中で止めました（\(pageFiles.count)ページ）")
+            phase = .finished("撮影を停止しました。")
         } catch {
             phase = .failed(error.localizedDescription)
         }
     }
 
-    private func turnPage(_ s: CaptureSettings) async throws {
-        try await bringTargetToFront(s.targetPID)
-        KeySender.send(keyCode: s.preset.keyCode, modifiers: s.preset.modifiers)
-        try await sleep(s.preset.delay)
+    private func capture(using capturer: ScreenCapturer, targetPID: pid_t) async throws -> CGImage {
+        try checkTarget(targetPID)
+        let image = try await capturer.capture()
+        try checkTarget(targetPID)
+        return image
     }
 
-    private func bringTargetToFront(_ pid: pid_t) async throws {
+    private func turnPage(_ s: CaptureSettings) async throws {
+        try checkTarget(s.targetPID)
+        try await KeySender.send(keyCode: s.preset.keyCode, modifiers: s.preset.modifiers, to: s.targetPID)
+        try await sleep(s.preset.validDelay)
+    }
+
+    private func prepareTarget(_ pid: pid_t) async throws {
+        try Task.checkCancellation()
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
             throw EngineError.targetGone
         }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return }
-        _ = app.activate(options: [])
-        try await sleep(0.5)
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            throw EngineError.targetNotFront
+        if !app.isActive {
+            NSApp.yieldActivation(to: app)
+            app.activate(options: [])
+        }
+        try await sleep(0.8)
+        try checkTarget(pid)
+    }
+
+    private func checkTarget(_ pid: pid_t) throws {
+        try Task.checkCancellation()
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            throw EngineError.targetGone
+        }
+        guard app.isActive else { throw EngineError.targetNotFront }
+    }
+
+    private func returnToApp(from pid: pid_t) {
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid {
+            NSApp.activate()
         }
     }
 
@@ -221,7 +280,7 @@ final class CaptureEngine: ObservableObject {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CaptureDocuments", isDirectory: true)
-            .appendingPathComponent(formatter.string(from: Date()), isDirectory: true)
+            .appendingPathComponent("\(formatter.string(from: Date()))-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

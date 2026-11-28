@@ -20,9 +20,14 @@ final class RegionSelector {
 
     func begin(completion: @escaping (RegionSelection?) -> Void) {
         guard windows.isEmpty else { return }
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            completion(nil)
+            return
+        }
         self.completion = completion
 
-        for screen in NSScreen.screens {
+        for screen in screens {
             let window = OverlayWindow(
                 contentRect: screen.frame,
                 styleMask: .borderless,
@@ -105,20 +110,18 @@ private final class SelectionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        start = convert(event.locationInWindow, from: nil)
+        start = boundedPoint(for: event)
         current = nil
         needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let s = start else { return }
-        let p = convert(event.locationInWindow, from: nil)
-        current = CGRect(x: min(s.x, p.x), y: min(s.y, p.y), width: abs(p.x - s.x), height: abs(p.y - s.y))
+        current = selectionRect(for: event)
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
-        if let r = current, r.width >= 20, r.height >= 20 {
+        if let r = selectionRect(for: event), r.width >= 20, r.height >= 20 {
             onFinish?(r)
         } else {
             start = nil
@@ -135,8 +138,23 @@ private final class SelectionView: NSView {
         }
     }
 
+    private func boundedPoint(for event: NSEvent) -> CGPoint {
+        let point = convert(event.locationInWindow, from: nil)
+        return CGPoint(
+            x: min(max(point.x, bounds.minX), bounds.maxX),
+            y: min(max(point.y, bounds.minY), bounds.maxY)
+        )
+    }
+
+    private func selectionRect(for event: NSEvent) -> CGRect? {
+        guard let start else { return nil }
+        let end = boundedPoint(for: event)
+        return CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                      width: abs(end.x - start.x), height: abs(end.y - start.y))
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.35).setFill()
+        NSColor.black.withAlphaComponent(0.42).setFill()
         bounds.fill()
 
         let attrs: [NSAttributedString.Key: Any] = [
@@ -147,17 +165,28 @@ private final class SelectionView: NSView {
         if let r = current {
             NSColor.clear.setFill()
             r.fill(using: .copy)
-            NSColor.systemBlue.setStroke()
+            NSColor(srgbRed: 1, green: 0.70, blue: 0.43, alpha: 1).setStroke()
             let path = NSBezierPath(rect: r)
             path.lineWidth = 2
             path.stroke()
-            let label = "\(Int(r.width)) × \(Int(r.height))" as NSString
-            label.draw(at: CGPoint(x: r.minX + 4, y: r.maxY + 6), withAttributes: attrs)
+            let label = "\(Int(r.width)) × \(Int(r.height)) pt" as NSString
+            let size = label.size(withAttributes: attrs)
+            let x = min(r.minX, bounds.maxX - size.width - 24)
+            let y = r.maxY + size.height + 24 <= bounds.maxY ? r.maxY + 8 : max(8, r.minY - size.height - 24)
+            drawLabel(label, size: size, at: CGPoint(x: x, y: y), attributes: attrs)
         } else {
-            let hint = "撮影したい範囲をドラッグしてください（Esc でキャンセル）" as NSString
+            let hint = "撮影したい範囲をドラッグ　·　Esc でキャンセル" as NSString
             let size = hint.size(withAttributes: attrs)
-            hint.draw(at: CGPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2), withAttributes: attrs)
+            let origin = CGPoint(x: bounds.midX - (size.width + 24) / 2, y: bounds.midY - (size.height + 12) / 2)
+            drawLabel(hint, size: size, at: origin, attributes: attrs)
         }
+    }
+
+    private func drawLabel(_ label: NSString, size: CGSize, at origin: CGPoint, attributes: [NSAttributedString.Key: Any]) {
+        let background = CGRect(origin: origin, size: CGSize(width: size.width + 24, height: size.height + 12))
+        NSColor(srgbRed: 0.08, green: 0.13, blue: 0.21, alpha: 0.96).setFill()
+        NSBezierPath(roundedRect: background, xRadius: 8, yRadius: 8).fill()
+        label.draw(at: CGPoint(x: origin.x + 12, y: origin.y + 6), withAttributes: attributes)
     }
 }
 

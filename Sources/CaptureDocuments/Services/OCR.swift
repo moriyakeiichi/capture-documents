@@ -11,14 +11,14 @@ enum OCR {
         var box: CGRect
     }
 
-    /// 読み取れなかったときは空の配列を返す
-    static func recognize(_ image: CGImage) async -> [Line] {
+    /// 画像に文字がなければ空の配列を返す
+    static func recognize(_ image: CGImage) async throws -> [Line] {
         if #available(macOS 15.0, *) {
             // macOS 15 以降の新しい文字認識。日本語の縦書きも読める
-            return (try? await recognizeModern(image)) ?? []
+            return try await recognizeModern(image)
         }
         // macOS 14：従来の文字認識（縦書きはほとんど読めない）
-        return (try? recognizeLegacy(image)) ?? []
+        return try recognizeLegacy(image)
     }
 
     @available(macOS 15.0, *)

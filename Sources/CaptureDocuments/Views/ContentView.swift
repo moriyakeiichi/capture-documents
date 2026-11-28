@@ -1,7 +1,13 @@
-import SwiftUI
 import AppKit
 import Combine
+import SwiftUI
 import UniformTypeIdentifiers
+
+enum CaptureTheme {
+    static let ink = Color(red: 0.07, green: 0.11, blue: 0.18)
+    static let amber = Color(red: 1, green: 0.70, blue: 0.43)
+    static let accent = Color(red: 0.65, green: 0.27, blue: 0.13)
+}
 
 struct ContentView: View {
     @EnvironmentObject private var store: PresetStore
@@ -11,6 +17,7 @@ struct ContentView: View {
     @State private var region: RegionSelection?
     @State private var apps: [NSRunningApplication] = []
     @State private var targetPID: pid_t?
+    @State private var isSelectingRegion = false
 
     @AppStorage("selectedPresetID") private var presetIDString = ""
     @AppStorage("useLimit") private var useLimit = false
@@ -19,279 +26,497 @@ struct ContentView: View {
     @AppStorage("imageFormat") private var formatRaw = ImageFormat.jpeg.rawValue
     @AppStorage("ocrEnabled") private var ocrEnabled = true
 
-    @State private var showEditor = false
-    @State private var confirmDiscard = false
-    @State private var exportMessage: String?
+    @State private var limitInput: String?
     @State private var hasScreen = Permissions.hasScreenRecording
     @State private var hasAX = Permissions.hasAccessibility
-
-    private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+    @State private var showEditor = false
+    @State private var confirmDiscard = false
+    @State private var trial: TrialCapture?
+    @State private var errorMessage: String?
 
     private var selectedPreset: PagePreset? {
         store.presets.first { $0.id.uuidString == presetIDString } ?? store.presets.first
     }
 
-    private var canStart: Bool {
-        region != nil && targetPID != nil && selectedPreset != nil
-            && (autoStop || useLimit) && !engine.isRunning && !engine.isExporting
+    private var setupLocked: Bool { engine.isBusy || isSelectingRegion }
+    private var needsPermissions: Bool { !hasScreen || !hasAX }
+    private let pageLimits = 1...CaptureEngine.hardLimit
+
+    private var validPageLimit: Int? {
+        let input = (limitInput ?? String(pageLimit)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = input.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? input
+        guard let value = Int(normalized), pageLimits.contains(value) else { return nil }
+        return value
+    }
+
+    private var captureProblem: String? {
+        if needsPermissions { return "撮影に必要な許可を設定してください。" }
+        if region == nil { return "書類を表示して、撮影範囲を選んでください。" }
+        if targetPID == nil { return "ページをめくるアプリを選んでください。" }
+        if selectedPreset == nil { return "ページ送りのプリセットを選んでください。" }
+        if !autoStop && !useLimit { return "停止条件を1つ以上選んでください。" }
+        if useLimit && validPageLimit == nil { return "上限は1〜\(CaptureEngine.hardLimit)ページです。" }
+        return nil
     }
 
     var body: some View {
-        Form {
-            if !hasScreen || !hasAX {
-                permissionSection
+        VStack(spacing: 0) {
+            header
+            Divider()
+            HStack(spacing: 0) {
+                settingsPane
+                    .frame(width: 334)
+                Divider()
+                PageReviewView(engine: engine, ocrEnabled: $ocrEnabled, export: exportPDF, openPDF: openPDF)
+                    .disabled(isSelectingRegion)
             }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            pageLimit = min(max(pageLimit, pageLimits.lowerBound), pageLimits.upperBound)
+            refreshEnvironment()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshEnvironment()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in
+            refreshApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            refreshApps()
+        }
+        .sheet(isPresented: $showEditor) {
+            PresetEditorView(initialSelection: selectedPreset?.id).environmentObject(store)
+        }
+        .sheet(item: $trial) { sample in
+            trialSheet(sample)
+        }
+        .alert("現在の撮影結果を置き換えますか？", isPresented: $confirmDiscard) {
+            Button("撮影する", role: .destructive, action: startCapture)
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("PDFに書き出していない変更があります。")
+        }
+        .alert("処理を完了できませんでした", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
 
-            Section("1. 撮影範囲") {
-                HStack {
-                    if let r = region {
-                        Text("\(Int(r.displayRect.width)) × \(Int(r.displayRect.height)) ポイント（\(r.displayName)）")
-                    } else {
-                        Text("未選択").foregroundStyle(.secondary)
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 42, height: 42)
+                .accessibilityHidden(true)
+            Text("ページ自動キャプチャ")
+                .font(.system(size: 21, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 19)
+        .padding(.bottom, 10)
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var settingsPane: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 17) {
+                    Text("撮影設定")
+                        .font(.system(size: 17, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    if needsPermissions {
+                        permissions
                     }
-                    Spacer()
-                    Button(region == nil ? "範囲を選ぶ…" : "選び直す…") { pickRegion() }
-                        .disabled(engine.isRunning)
+                    sourceControls
+                    Divider()
+                    presetControls
+                    Divider()
+                    stopControls
+                    Divider()
+                    formatPicker
                 }
-                Text("書類を表示した画面の上でドラッグします。対象アプリは自動で選ばれます。")
-                    .font(.caption).foregroundStyle(.secondary)
+                .padding(22)
             }
+            .disabled(setupLocked)
+            Divider()
+            captureFooter
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
 
-            Section("2. 対象アプリ") {
-                HStack {
-                    Picker("ページをめくるアプリ", selection: $targetPID) {
-                        Text("選択してください").tag(pid_t?.none)
-                        ForEach(apps, id: \.processIdentifier) { app in
-                            Text(app.localizedName ?? "（名前なし）").tag(Optional(app.processIdentifier))
+    private var permissions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("撮影に必要な許可", systemImage: "lock")
+                .font(.subheadline.weight(.semibold))
+            if !hasScreen {
+                permissionRow("画面収録") {
+                    Permissions.requestScreenRecording()
+                    Permissions.openScreenRecordingSettings()
+                }
+            }
+            if !hasAX {
+                permissionRow("アクセシビリティ") {
+                    Permissions.requestAccessibility()
+                    Permissions.openAccessibilitySettings()
+                }
+            }
+            if !hasScreen {
+                Text("画面収録を許可したら、アプリを開き直してください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func permissionRow(_ title: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title)
+                .font(.subheadline)
+            Spacer(minLength: 4)
+            Button("設定を開く…", action: action)
+                .controlSize(.small)
+                .accessibilityLabel("\(title)の設定を開く")
+        }
+    }
+
+    private var sourceControls: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                fieldHeading("撮影範囲")
+                Spacer()
+                Button("試し撮り", systemImage: "camera", action: testCapture)
+                    .controlSize(.small)
+                    .disabled(!hasScreen || region == nil || targetPID == nil)
+                    .help("選んだ範囲を1枚撮り、写り具合を確認します")
+            }
+            Button(action: pickRegion) {
+                HStack(spacing: 10) {
+                    Image(systemName: "viewfinder")
+                        .font(.system(size: 18, weight: .medium))
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let region {
+                            Text("\(Int(region.displayRect.width)) × \(Int(region.displayRect.height)) pt")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                            Text(region.displayName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("範囲を選ぶ…")
+                                .font(.subheadline.weight(.semibold))
                         }
                     }
-                    Button {
-                        refreshApps()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .help("アプリの一覧を更新")
+                    Spacer(minLength: 8)
+                    Image(systemName: region == nil ? "arrow.up.right" : "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 5)
             }
+            .controlSize(.large)
+            .accessibilityLabel(region == nil ? "撮影範囲を選ぶ" : "撮影範囲を選び直す")
+            .accessibilityValue(region.map { "\($0.displayName)、\(Int($0.displayRect.width)) × \(Int($0.displayRect.height)) ポイント" } ?? "未選択")
 
-            Section("3. ページのめくり方") {
-                Picker("プリセット", selection: $presetIDString) {
-                    ForEach(store.presets) { p in
-                        Text(p.name).tag(p.id.uuidString)
-                    }
-                }
-                if let p = selectedPreset {
-                    Text("送るキー: \(p.keyDisplay)　待ち時間: \(String(format: "%.1f", p.delay))秒")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Button("プリセットを編集…") { showEditor = true }
-            }
-
-            Section("4. 止め方") {
-                Toggle("前のページと同じ画面になったら自動で止める", isOn: $autoStop)
-                HStack {
-                    Toggle("ページ数で止める", isOn: $useLimit)
-                    Spacer()
-                    TextField("", value: $pageLimit, format: .number)
-                        .frame(width: 70)
-                        .multilineTextAlignment(.trailing)
-                        .disabled(!useLimit)
-                    Stepper("", value: $pageLimit, in: 1...CaptureEngine.hardLimit)
-                        .labelsHidden()
-                        .disabled(!useLimit)
-                    Text("ページ")
-                }
-                if !autoStop && !useLimit {
-                    Text("どちらかをオンにしてください").font(.caption).foregroundStyle(.red)
-                }
-            }
-
-            Section("5. 画質と文字認識") {
-                Picker("保存形式", selection: $formatRaw) {
-                    ForEach(ImageFormat.allCases) { f in
-                        Text(f.label).tag(f.rawValue)
-                    }
-                }
-                Toggle("PDFに書き出すときに文字認識（OCR）をかける", isOn: $ocrEnabled)
-                Text("見た目はそのままで、文字の検索やコピーができるPDFになります。1ページあたり1秒前後かかります。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Section("撮影") {
-                controlArea
-            }
-        }
-        .formStyle(.grouped)
-        .sheet(isPresented: $showEditor) {
-            PresetEditorView().environmentObject(store)
-        }
-        .confirmationDialog("まだPDFに書き出していないページがあります。破棄して撮り直しますか？",
-                            isPresented: $confirmDiscard) {
-            Button("破棄して撮影する", role: .destructive) { startCapture() }
-        }
-        .onAppear {
-            refreshApps()
-            if store.presets.first(where: { $0.id.uuidString == presetIDString }) == nil {
-                presetIDString = store.presets.first?.id.uuidString ?? ""
-            }
-        }
-        .onReceive(timer) { _ in
-            hasScreen = Permissions.hasScreenRecording
-            hasAX = Permissions.hasAccessibility
-        }
-    }
-
-    // MARK: - 部品
-
-    private var permissionSection: some View {
-        Section("最初に許可が必要です") {
-            permissionRow("画面収録（撮影に必要）", granted: hasScreen) {
-                Permissions.requestScreenRecording()
-                Permissions.openScreenRecordingSettings()
-            }
-            permissionRow("アクセシビリティ（キー送信に必要）", granted: hasAX) {
-                Permissions.requestAccessibility()
-                Permissions.openAccessibilitySettings()
-            }
-            Text("システム設定でこのアプリをオンにしたら、アプリを一度終了して開き直してください。")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func permissionRow(_ title: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        HStack {
-            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(granted ? Color.green : Color.orange)
-            Text(title)
-            Spacer()
-            if !granted {
-                Button("許可する…", action: action)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var controlArea: some View {
-        if let status = statusText {
-            Text(status.text).foregroundStyle(status.color)
-        }
-
-        HStack {
-            if engine.isRunning {
-                Button("停止（Esc）") { engine.stop() }
-                    .keyboardShortcut(.cancelAction)
-            } else {
-                Button("スタート") {
-                    if engine.hasUnsavedPages { confirmDiscard = true } else { startCapture() }
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(!canStart)
-            }
-            Spacer()
-            Text("\(engine.pageFiles.count) ページ撮影済み").monospacedDigit()
-        }
-
-        if let img = engine.lastImage {
-            Image(nsImage: img)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: .infinity, maxHeight: 220)
-        }
-
-        if !engine.isRunning && !engine.pageFiles.isEmpty {
             HStack {
-                Button(exportButtonTitle) { exportPDF() }
-                    .disabled(engine.isExporting)
-                Button("最後のページを削除") { engine.removeLastPage() }
-                    .disabled(engine.isExporting)
-                Spacer()
-                Button("画像フォルダを表示") { engine.revealImages() }
+                Text("対象アプリ")
+                    .font(.subheadline)
+                Spacer(minLength: 6)
+                Picker("対象アプリ", selection: $targetPID) {
+                    Text("アプリを選択").tag(nil as pid_t?)
+                    ForEach(apps, id: \.processIdentifier) { app in
+                        Text(app.localizedName ?? "名前のないアプリ").tag(Optional(app.processIdentifier))
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 178)
+                Button(action: refreshApps) {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("アプリの一覧を更新")
+                .help("アプリの一覧を更新")
             }
         }
+    }
 
-        if let m = exportMessage {
-            Text(m).font(.caption)
+    private var presetControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                fieldHeading("ページ送り")
+                Spacer()
+                Button("プリセットを編集…") { showEditor = true }
+                    .controlSize(.small)
+            }
+            Picker("ページ送りのプリセット", selection: Binding(
+                get: { selectedPreset?.id.uuidString ?? "" },
+                set: { presetIDString = $0 }
+            )) {
+                ForEach(store.presets) { preset in
+                    Text(preset.displayName).tag(preset.id.uuidString)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let preset = selectedPreset {
+                HStack(spacing: 8) {
+                    Text(preset.keyDisplay)
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                    Text("\(preset.validDelay, format: .number.precision(.fractionLength(1))) 秒待つ")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
         }
     }
 
-    private var exportButtonTitle: String {
-        guard engine.isExporting else { return "PDFに書き出す…" }
-        if let p = engine.exportProgress, p.total > 0 {
-            return "書き出し中… \(p.done) / \(p.total)"
+    private var stopControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            fieldHeading("停止条件")
+            Toggle("同じ画面が続いたら停止", isOn: $autoStop)
+            HStack(spacing: 7) {
+                Toggle("上限ページ数を指定", isOn: $useLimit)
+                Spacer(minLength: 3)
+                TextField("上限ページ数", text: Binding(
+                    get: { limitInput ?? String(pageLimit) },
+                    set: { value in
+                        limitInput = value
+                        if let limit = validPageLimit { pageLimit = limit }
+                    }
+                ))
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 52)
+                .disabled(!useLimit)
+                Stepper("上限ページ数を調整", value: Binding(
+                    get: { validPageLimit ?? min(max(pageLimit, pageLimits.lowerBound), pageLimits.upperBound) },
+                    set: { limit in
+                        pageLimit = limit
+                        limitInput = nil
+                    }
+                ), in: pageLimits)
+                .labelsHidden()
+                .disabled(!useLimit)
+                Text("ページ")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if useLimit && validPageLimit == nil {
+                Text("1〜\(CaptureEngine.hardLimit)の整数を入力してください。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
         }
-        return "書き出し中…"
+        .toggleStyle(.checkbox)
     }
 
-    private var statusText: (text: String, color: Color)? {
+    private var formatPicker: some View {
+        HStack {
+            fieldHeading("画像形式")
+            Spacer(minLength: 8)
+            Picker("撮影画像の保存形式", selection: $formatRaw) {
+                ForEach(ImageFormat.allCases) { format in
+                    Text(format.label).tag(format.rawValue)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(width: 142)
+            .help("JPEGはファイルを小さく、PNGは画質を保って保存します")
+        }
+    }
+
+    private func fieldHeading(_ text: String) -> some View {
+        Text(text).font(.subheadline.weight(.semibold))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var captureFooter: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let status = captureStatus
+            Label(status.text, systemImage: status.icon)
+                .font(.caption)
+                .foregroundStyle(status.color)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.updatesFrequently)
+
+            if engine.isRunning {
+                Button {
+                    engine.stop()
+                } label: {
+                    Label("撮影を停止", systemImage: "stop.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.borderedProminent)
+                .tint(CaptureTheme.accent)
+                .controlSize(.large)
+            } else {
+                Button {
+                    refreshEnvironment()
+                    guard captureProblem == nil else { return }
+                    if engine.hasUnsavedPages { confirmDiscard = true } else { startCapture() }
+                } label: {
+                    Label("撮影を開始", systemImage: "record.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut(.return, modifiers: [.command])
+                .buttonStyle(.borderedProminent)
+                .tint(CaptureTheme.accent)
+                .controlSize(.large)
+                .disabled(setupLocked || captureProblem != nil)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+    }
+
+    private var captureStatus: (text: String, icon: String, color: Color) {
+        if engine.isTesting { return ("試し撮り中…", "camera", .secondary) }
+        if isSelectingRegion { return ("ドラッグして範囲を選んでください。", "viewfinder", .secondary) }
+        if engine.isExporting { return ("PDFを書き出しています。", "doc.badge.arrow.up", .secondary) }
         switch engine.phase {
-        case .idle: return nil
-        case .preparing: return ("準備中…", Color.secondary)
-        case .running: return ("撮影中… 止めるときは Esc キー", Color.blue)
-        case .finished(let m): return (m, Color.green)
-        case .failed(let m): return (m, Color.red)
+        case .idle:
+            if let problem = captureProblem { return (problem, "info.circle", .secondary) }
+            return ("撮影を開始できます。", "checkmark.circle", .secondary)
+        case .preparing:
+            return ("対象アプリを表示しています。", "hourglass", .secondary)
+        case .running:
+            return ("撮影中　Esc で停止", "record.circle", CaptureTheme.accent)
+        case .finished(let message):
+            if let problem = captureProblem { return (problem, "info.circle", .secondary) }
+            return (message, "checkmark.circle", .secondary)
+        case .failed(let message):
+            return (message, "exclamationmark.circle", .red)
         }
     }
-
-    // MARK: - 操作
 
     private func pickRegion() {
-        selector.begin { result in
-            guard let r = result else { return }
-            region = r
-            refreshApps()
-            let center = CGPoint(x: r.globalRect.midX, y: r.globalRect.midY)
-            if let pid = WindowLocator.ownerPID(atCocoaPoint: center),
-               apps.contains(where: { $0.processIdentifier == pid }) {
-                targetPID = pid
+        guard !setupLocked else { return }
+        let window = NSApp.keyWindow
+        isSelectingRegion = true
+        window?.orderOut(nil)
+        selector.begin { selection in
+            if let selection {
+                region = selection
+                refreshApps()
+                let center = CGPoint(x: selection.globalRect.midX, y: selection.globalRect.midY)
+                let owner = WindowLocator.ownerPID(atCocoaPoint: center)
+                targetPID = apps.first { $0.processIdentifier == owner }?.processIdentifier
             }
+            window?.makeKeyAndOrderFront(nil)
+            isSelectingRegion = false
         }
+    }
+
+    private func refreshEnvironment() {
+        refreshApps()
+        hasScreen = Permissions.hasScreenRecording
+        hasAX = Permissions.hasAccessibility
     }
 
     private func refreshApps() {
         let me = ProcessInfo.processInfo.processIdentifier
         apps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && $0.processIdentifier != me }
-            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
-        if let pid = targetPID, !apps.contains(where: { $0.processIdentifier == pid }) {
-            targetPID = nil
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != me && !$0.isTerminated }
+            .sorted { ($0.localizedName ?? "").localizedStandardCompare($1.localizedName ?? "") == .orderedAscending }
+        if let targetPID, !apps.contains(where: { $0.processIdentifier == targetPID }) {
+            self.targetPID = nil
+        }
+    }
+
+    private func testCapture() {
+        refreshEnvironment()
+        guard !setupLocked, hasScreen, let region, let targetPID else { return }
+        Task {
+            do {
+                let image = try await engine.testCapture(selection: region, targetPID: targetPID)
+                trial = TrialCapture(image: image, displayName: region.displayName)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     private func startCapture() {
-        guard Permissions.hasAccessibility else {
-            Permissions.requestAccessibility()
-            return
-        }
-        guard let region, let pid = targetPID, let preset = selectedPreset else { return }
-        exportMessage = nil
+        refreshEnvironment()
+        guard !setupLocked, captureProblem == nil,
+              let region, let targetPID, let selectedPreset else { return }
         engine.start(CaptureSettings(
             selection: region,
-            preset: preset,
-            targetPID: pid,
-            pageLimit: useLimit ? max(1, pageLimit) : nil,
+            preset: selectedPreset,
+            targetPID: targetPID,
+            pageLimit: useLimit ? validPageLimit : nil,
             autoStop: autoStop,
             format: ImageFormat(rawValue: formatRaw) ?? .jpeg
         ))
     }
 
     private func exportPDF() {
+        guard !setupLocked, engine.includedPageCount > 0 else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.canCreateDirectories = true
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmm"
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
         panel.nameFieldStringValue = "capture-\(formatter.string(from: Date())).pdf"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        let ocr = ocrEnabled
         Task {
             do {
-                try await engine.exportPDF(to: url, ocr: ocrEnabled)
-                exportMessage = "書き出しました: \(url.lastPathComponent)（\(engine.pageFiles.count)ページ）"
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+                try await engine.exportPDF(to: url, ocr: ocr)
             } catch {
-                exportMessage = "書き出しに失敗しました: \(error.localizedDescription)"
+                errorMessage = error.localizedDescription
             }
         }
     }
+
+    private func openPDF(_ url: URL) {
+        if !NSWorkspace.shared.open(url) {
+            errorMessage = "保存したPDFを開けませんでした。移動または削除されていないか確認してください。"
+        }
+    }
+
+    private func trialSheet(_ sample: TrialCapture) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("試し撮り").font(.title2.weight(.semibold))
+                    Text("\(sample.displayName) · 撮影範囲の確認用")
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("閉じる") { trial = nil }
+                    .keyboardShortcut(.defaultAction)
+            }
+            Image(nsImage: sample.image)
+                .resizable()
+                .scaledToFit()
+                .padding(18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(CaptureTheme.ink, in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityLabel("試し撮りした画像")
+        }
+        .padding(22)
+        .frame(width: 620, height: 500)
+    }
+}
+
+private struct TrialCapture: Identifiable {
+    let id = UUID()
+    let image: NSImage
+    let displayName: String
 }

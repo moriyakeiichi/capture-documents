@@ -1,5 +1,5 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 /// 押したキーをそのまま記録する
 @MainActor
@@ -15,14 +15,13 @@ final class KeyRecorder: ObservableObject {
             let label = KeyNames.label(keyCode: event.keyCode, characters: event.charactersIgnoringModifiers)
             completion(event.keyCode, mods, label)
             self?.stop()
-            return nil // このキー入力はほかに渡さない
+            return nil
         }
+        if monitor == nil { isRecording = false }
     }
 
     func stop() {
-        if let m = monitor {
-            NSEvent.removeMonitor(m)
-        }
+        if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         isRecording = false
     }
@@ -35,113 +34,180 @@ struct PresetEditorView: View {
     @State private var selectedID: UUID?
     @State private var confirmReset = false
 
+    init(initialSelection: UUID?) {
+        _selectedID = State(initialValue: initialSelection)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            Label("ページ送りプリセット", systemImage: "keyboard")
+                .font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(18)
+            Divider()
+
             HStack(spacing: 0) {
-                List(selection: $selectedID) {
-                    ForEach(store.presets) { p in
-                        Text(p.name).tag(p.id)
-                    }
-                    .onMove { from, to in
-                        store.presets.move(fromOffsets: from, toOffset: to)
-                    }
-                }
-                .frame(width: 240)
-
+                list
+                    .frame(width: 254)
                 Divider()
-
                 detail
+                    .padding(19)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
 
             Divider()
-
             HStack {
-                Button { addPreset() } label: { Image(systemName: "plus") }
-                    .help("プリセットを追加")
-                Button { removePreset() } label: { Image(systemName: "minus") }
-                    .help("選んだプリセットを削除")
-                    .disabled(selectedID == nil || store.presets.count <= 1)
-                Button("初期設定に戻す") { confirmReset = true }
-                Spacer()
-                Button("閉じる") {
+                Button("初期設定に戻す…") {
                     recorder.stop()
-                    dismiss()
+                    confirmReset = true
                 }
-                .keyboardShortcut(.defaultAction)
+                Spacer()
+                Button("完了") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CaptureTheme.accent)
+                    .keyboardShortcut(.defaultAction)
             }
-            .padding()
+            .padding(16)
         }
-        .frame(width: 640, height: 400)
-        .onAppear { selectedID = store.presets.first?.id }
+        .frame(width: 650, height: 390)
+        .onAppear {
+            if selectedID == nil { selectedID = store.presets.first?.id }
+        }
+        .onChange(of: selectedID) { _, _ in recorder.stop() }
         .onDisappear { recorder.stop() }
-        .confirmationDialog("プリセットを初期設定に戻しますか？", isPresented: $confirmReset) {
+        .alert("プリセットを初期設定に戻しますか？", isPresented: $confirmReset) {
             Button("初期設定に戻す", role: .destructive) {
                 store.resetToDefaults()
                 selectedID = store.presets.first?.id
             }
+            Button("キャンセル", role: .cancel) {}
+        }
+    }
+
+    private var list: some View {
+        VStack(spacing: 0) {
+            List(selection: $selectedID) {
+                ForEach(store.presets) { preset in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(preset.displayName)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(2)
+                        Text("\(preset.keyDisplay)  ·  \(preset.validDelay, format: .number.precision(.fractionLength(1))) 秒")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                    .tag(preset.id)
+                }
+                .onMove { from, to in store.presets.move(fromOffsets: from, toOffset: to) }
+            }
+            .listStyle(.sidebar)
+            Divider()
+            HStack(spacing: 7) {
+                Button(action: addPreset) { Image(systemName: "plus") }
+                    .accessibilityLabel("プリセットを追加")
+                    .help("プリセットを追加")
+                Button(action: removePreset) { Image(systemName: "minus") }
+                    .accessibilityLabel("選んだプリセットを削除")
+                    .help("選んだプリセットを削除")
+                    .disabled(selectedID == nil || store.presets.count <= 1)
+                Spacer()
+            }
+            .padding(10)
         }
     }
 
     @ViewBuilder
     private var detail: some View {
-        if let id = selectedID, let idx = store.presets.firstIndex(where: { $0.id == id }) {
-            Form {
-                TextField("名前", text: $store.presets[idx].name)
+        if let preset = store.presets.first(where: { $0.id == selectedID }) {
+            let value = binding(for: preset)
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("プリセット名").font(.subheadline.weight(.semibold))
+                    TextField("プリセット名", text: value.name).labelsHidden()
+                }
 
-                LabeledContent("送るキー") {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("送るキー").font(.subheadline.weight(.semibold))
                     HStack {
-                        Text(store.presets[idx].keyDisplay)
-                            .font(.system(.body, design: .monospaced))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary))
-                        Button(recorder.isRecording ? "キーを押してください…" : "キーを記録") {
-                            startRecording(for: id)
+                        Text(preset.keyDisplay)
+                            .font(.system(.body, design: .monospaced).weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                        Spacer()
+                        if recorder.isRecording {
+                            Button("記録をキャンセル") { recorder.stop() }
+                        } else {
+                            Button("キーを記録") { startRecording(for: preset.id) }
                         }
                     }
-                }
-
-                LabeledContent("待ち時間") {
-                    HStack {
-                        Slider(value: $store.presets[idx].delay, in: 0.2...5.0, step: 0.1)
-                        Text(String(format: "%.1f 秒", store.presets[idx].delay))
-                            .monospacedDigit()
-                            .frame(width: 56, alignment: .trailing)
+                    if recorder.isRecording {
+                        Text("ページ送りに使うキーを押してください。")
+                            .foregroundStyle(.secondary)
+                            .font(.caption)
                     }
                 }
 
-                Text("待ち時間は、キーを押してから撮影するまでの時間です。ページが切り替わるアニメーションより長めにしてください。短すぎると、めくり途中の画面が写ったり、同じページと誤判定して止まったりします。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("待ち時間").font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(preset.validDelay, format: .number.precision(.fractionLength(1))) 秒")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding(
+                        get: { value.wrappedValue.validDelay },
+                        set: { value.delay.wrappedValue = $0 }
+                    ), in: PagePreset.delayRange, step: 0.1) { Text("待ち時間") }
+                    .labelsHidden()
+                    Text("キーを送ってから次のページを撮影するまでの時間です。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            .formStyle(.grouped)
         } else {
-            Text("左の一覧からプリセットを選んでください")
+            Text("編集するプリセットを選んでください。")
                 .foregroundStyle(.secondary)
-                .padding()
         }
+    }
+
+    private func binding(for preset: PagePreset) -> Binding<PagePreset> {
+        Binding(
+            get: { store.presets.first { $0.id == preset.id } ?? preset },
+            set: { value in
+                if let index = store.presets.firstIndex(where: { $0.id == preset.id }) {
+                    store.presets[index] = value
+                }
+            }
+        )
     }
 
     private func startRecording(for id: UUID) {
         recorder.record { code, mods, label in
-            guard let i = store.presets.firstIndex(where: { $0.id == id }) else { return }
-            store.presets[i].keyCode = code
-            store.presets[i].modifiers = mods
-            store.presets[i].keyLabel = label
+            guard let index = store.presets.firstIndex(where: { $0.id == id }) else { return }
+            var preset = store.presets[index]
+            preset.keyCode = code
+            preset.modifiers = mods
+            preset.keyLabel = label
+            store.presets[index] = preset
         }
     }
 
     private func addPreset() {
-        let p = PagePreset(name: "新しいプリセット", keyCode: 124, keyLabel: "→", delay: 1.0)
-        store.presets.append(p)
-        selectedID = p.id
+        let preset = PagePreset(name: "新しいプリセット", keyCode: 124, keyLabel: "→")
+        store.presets.append(preset)
+        selectedID = preset.id
     }
 
     private func removePreset() {
-        guard let id = selectedID, store.presets.count > 1 else { return }
-        store.presets.removeAll { $0.id == id }
-        selectedID = store.presets.first?.id
+        guard let selectedID, store.presets.count > 1,
+              let index = store.presets.firstIndex(where: { $0.id == selectedID }) else { return }
+        store.presets.remove(at: index)
+        self.selectedID = store.presets[min(index, store.presets.count - 1)].id
     }
 }

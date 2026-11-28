@@ -8,6 +8,7 @@ let package = Package(
         .executableTarget(
             name: "CaptureDocuments",
             path: "Sources/CaptureDocuments"
-        )
+        ),
+        .testTarget(name: "CaptureDocumentsTests", dependencies: ["CaptureDocuments"])
     ]
 )
