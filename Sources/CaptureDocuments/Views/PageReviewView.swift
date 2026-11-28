@@ -4,6 +4,9 @@ import SwiftUI
 struct PageReviewView: View {
     @ObservedObject var engine: CaptureEngine
     @Binding var ocrEnabled: Bool
+    @Binding var automaticExportEnabled: Bool
+    var automaticExportFolder: URL?
+    var chooseExportFolder: () -> Void
     var export: () -> Void
     var openPDF: (URL) -> Void
 
@@ -148,6 +151,7 @@ struct PageReviewView: View {
 
     private var exportControls: some View {
         VStack(alignment: .leading, spacing: 9) {
+            automaticExportControls
             HStack {
                 Toggle("文字認識（OCR）", isOn: $ocrEnabled)
                     .toggleStyle(.checkbox)
@@ -168,6 +172,11 @@ struct PageReviewView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+            } else if let error = engine.automaticExportError {
+                Label("自動保存に失敗しました。\(error)", systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if let url = engine.currentPDF {
                 HStack {
                     Label("保存済み  \(url.lastPathComponent)", systemImage: "checkmark.circle")
@@ -182,6 +191,26 @@ struct PageReviewView: View {
                 }
             }
         }
+    }
+
+    private var automaticExportControls: some View {
+        HStack {
+            Toggle("撮影完了後にPDFを自動保存", isOn: $automaticExportEnabled)
+                .toggleStyle(.checkbox)
+                .fixedSize(horizontal: true, vertical: false)
+            if automaticExportEnabled {
+                Spacer(minLength: 8)
+                Button(action: chooseExportFolder) {
+                    Label(automaticExportFolder?.lastPathComponent ?? "保存先を選ぶ…", systemImage: "folder")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .accessibilityLabel("PDFの自動保存先を選ぶ")
+                .accessibilityValue(automaticExportFolder?.path ?? "未選択")
+                .help(automaticExportFolder?.path ?? "PDFの自動保存先を選ぶ")
+            }
+        }
+        .disabled(engine.isBusy)
     }
 
     private func selectPage(at index: Int) {

@@ -25,31 +25,76 @@ enum PDFExportError: LocalizedError {
 
 /// 撮影した画像を 1 ページずつ並べて PDF にする
 enum PDFExporter {
+    enum Destination {
+        case file(URL)
+        case datedFile(in: URL, at: Date = Date())
+
+        var directory: URL {
+            switch self {
+            case .file(let url): return url.deletingLastPathComponent()
+            case .datedFile(let directory, _): return directory
+            }
+        }
+    }
+
+    static func suggestedFilename(at date: Date = Date(), sequence: Int = 1) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let suffix = sequence == 1 ? "" : "-\(sequence)"
+        return "capture-\(formatter.string(from: date))\(suffix).pdf"
+    }
+
     /// - Parameters:
     ///   - scale: Retina 倍率。画面上の大きさ（ポイント）をそのままページの大きさにする
     ///   - ocr: true なら文字認識をかけ、見えないテキストを重ねる（検索・コピーできる PDF になる）
     ///   - progress: 1 ページ終わるごとに（終わったページ数, 全ページ数）で呼ばれる
+    @discardableResult
     static func export(
         pages: [URL],
         scale: CGFloat,
-        to url: URL,
+        to destination: Destination,
         ocr: Bool = false,
         progress: (@Sendable (Int, Int) async -> Void)? = nil
-    ) async throws {
+    ) async throws -> URL {
         guard !pages.isEmpty else { throw PDFExportError.noPages }
         let files = FileManager.default
-        let replacing = files.fileExists(atPath: url.path)
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".capture-\(UUID().uuidString).pdf")
+        let replacing: Bool
+        if case .file(let url) = destination {
+            replacing = files.fileExists(atPath: url.path)
+        } else {
+            replacing = false
+        }
+        let temporary = destination.directory.appendingPathComponent(".capture-\(UUID().uuidString).pdf")
         defer { try? files.removeItem(at: temporary) }
 
         try await write(pages: pages, scale: scale, to: temporary, ocr: ocr, progress: progress)
         guard CGPDFDocument(temporary as CFURL)?.numberOfPages == pages.count else {
             throw PDFExportError.incompletePDF
         }
-        if replacing {
-            _ = try files.replaceItemAt(url, withItemAt: temporary)
-        } else {
-            try files.moveItem(at: temporary, to: url)
+        switch destination {
+        case .file(let url):
+            if replacing {
+                _ = try files.replaceItemAt(url, withItemAt: temporary)
+            } else {
+                try files.moveItem(at: temporary, to: url)
+            }
+            return url
+        case .datedFile(let directory, let date):
+            return try moveToAvailableFilename(temporary, in: directory, at: date)
+        }
+    }
+
+    private static func moveToAvailableFilename(_ temporary: URL, in directory: URL, at date: Date) throws -> URL {
+        var sequence = 1
+        while true {
+            let url = directory.appendingPathComponent(suggestedFilename(at: date, sequence: sequence))
+            do {
+                try FileManager.default.moveItem(at: temporary, to: url)
+                return url
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                sequence += 1
+            }
         }
     }
 

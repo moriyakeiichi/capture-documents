@@ -2,6 +2,11 @@ import AppKit
 import Foundation
 
 struct CaptureSettings {
+    struct AutomaticExport {
+        let folder: URL
+        let ocr: Bool
+    }
+
     var selection: RegionSelection
     var preset: PagePreset
     var targetPID: pid_t
@@ -10,6 +15,7 @@ struct CaptureSettings {
     /// 前のページと同じ画面になったら止める
     var autoStop: Bool
     var format: ImageFormat
+    var automaticExport: AutomaticExport? = nil
 }
 
 enum EngineError: LocalizedError {
@@ -58,6 +64,7 @@ final class CaptureEngine: ObservableObject {
     @Published private(set) var pageFiles: [URL] = []
     @Published private(set) var excludedPages: Set<URL> = []
     @Published private(set) var exportedPDF: URL?
+    @Published private(set) var automaticExportError: String?
 
     private var exportedPages: [URL] = []
     private var pointScale: CGFloat = 2
@@ -79,6 +86,7 @@ final class CaptureEngine: ObservableObject {
 
     func start(_ settings: CaptureSettings) {
         guard !isBusy, task == nil else { return }
+        automaticExportError = nil
         isRunning = true
         phase = .preparing
         task = Task { [weak self] in
@@ -87,7 +95,7 @@ final class CaptureEngine: ObservableObject {
     }
 
     func stop() {
-        task?.cancel()
+        if isRunning { task?.cancel() }
     }
 
     func setIncluded(_ included: Bool, page: URL) {
@@ -123,6 +131,11 @@ final class CaptureEngine: ObservableObject {
 
     func exportPDF(to url: URL, ocr: Bool) async throws {
         guard !isBusy else { throw EngineError.busy }
+        automaticExportError = nil
+        try await writePDF(to: .file(url), ocr: ocr)
+    }
+
+    private func writePDF(to destination: PDFExporter.Destination, ocr: Bool) async throws {
         let files = pagesToExport
         let scale = pointScale
         isExporting = true
@@ -134,8 +147,8 @@ final class CaptureEngine: ObservableObject {
         let report: @Sendable (Int, Int) async -> Void = { [weak self] done, total in
             await self?.updateExportProgress(done: done, total: total)
         }
-        try await Task.detached(priority: .userInitiated) {
-            try await PDFExporter.export(pages: files, scale: scale, to: url, ocr: ocr, progress: report)
+        let url = try await Task.detached(priority: .userInitiated) {
+            try await PDFExporter.export(pages: files, scale: scale, to: destination, ocr: ocr, progress: report)
         }.value
         exportedPages = files
         exportedPDF = url
@@ -146,88 +159,99 @@ final class CaptureEngine: ObservableObject {
     }
 
     private func run(_ s: CaptureSettings) async {
-        installEscMonitor()
+        defer { task = nil }
 
-        defer {
-            removeEscMonitor()
-            task = nil
-            isRunning = false
-            returnToApp(from: s.targetPID)
-        }
-
-        var capturedCount = 0
         do {
-            try await prepareTarget(s.targetPID)
-            let capturer = try await ScreenCapturer(selection: s.selection, targetPID: s.targetPID)
-            let dir = try makeWorkDirectory()
-            defer {
-                if capturedCount == 0 { try? FileManager.default.removeItem(at: dir) }
-            }
-
-            phase = .running
-
-            var previous: [UInt8]?
-            var sameStreak = 0
-
-            while true {
-                let image = try await capture(using: capturer, targetPID: s.targetPID)
-                guard let thumb = ImageCompare.thumbnail(image) else { throw EngineError.imageProcessing }
-
-                if capturedCount == 0, ImageCompare.isBlack(thumb) {
-                    throw EngineError.blackImage
+            let message = try await capturePages(s)
+            try Task.checkCancellation()
+            phase = .finished(message)
+            if let automatic = s.automaticExport {
+                do {
+                    try await writePDF(to: .datedFile(in: automatic.folder), ocr: automatic.ocr)
+                } catch {
+                    automaticExportError = error.localizedDescription
                 }
-
-                if s.autoStop, let prev = previous, ImageCompare.isSame(prev, thumb) {
-                    sameStreak += 1
-                    switch sameStreak {
-                    case 1:
-                        // 描画が遅れているだけかもしれないので、もう少し待って撮り直す
-                        try await sleep(s.preset.validDelay)
-                    case 2:
-                        // キーを取りこぼしたかもしれないので、もう一度だけ押す
-                        try await turnPage(s)
-                    default:
-                        phase = .finished("同じ画面が続いたため停止しました。")
-                        return
-                    }
-                    continue
-                }
-
-                sameStreak = 0
-                previous = thumb
-
-                let name = String(format: "page-%04d.%@", capturedCount + 1, s.format.fileExtension)
-                let url = dir.appendingPathComponent(name)
-                try await Task.detached(priority: .userInitiated) {
-                    try ImageWriter.write(image, to: url, format: s.format)
-                }.value
-                if capturedCount == 0 {
-                    workDirectory = dir
-                    pointScale = s.selection.scale
-                    exportedPDF = nil
-                    exportedPages = []
-                    excludedPages = []
-                    pageFiles = [url]
-                } else {
-                    pageFiles.append(url)
-                }
-                capturedCount += 1
-
-                if let limit = s.pageLimit, capturedCount >= limit {
-                    phase = .finished("指定した\(limit)ページを撮影しました。")
-                    return
-                }
-                if capturedCount >= Self.hardLimit {
-                    phase = .finished("上限の\(Self.hardLimit)ページに達したため停止しました。")
-                    return
-                }
-
-                try await turnPage(s)
             }
         } catch is CancellationError {
             phase = .finished("撮影を停止しました。")
         } catch {
             phase = .failed(error.localizedDescription)
+        }
+    }
+
+    private func capturePages(_ s: CaptureSettings) async throws -> String {
+        installEscMonitor()
+
+        defer {
+            removeEscMonitor()
+            isRunning = false
+            returnToApp(from: s.targetPID)
+        }
+
+        var capturedCount = 0
+        try await prepareTarget(s.targetPID)
+        let capturer = try await ScreenCapturer(selection: s.selection, targetPID: s.targetPID)
+        let dir = try makeWorkDirectory()
+        defer {
+            if capturedCount == 0 { try? FileManager.default.removeItem(at: dir) }
+        }
+
+        phase = .running
+
+        var previous: [UInt8]?
+        var sameStreak = 0
+
+        while true {
+            let image = try await capture(using: capturer, targetPID: s.targetPID)
+            guard let thumb = ImageCompare.thumbnail(image) else { throw EngineError.imageProcessing }
+
+            if capturedCount == 0, ImageCompare.isBlack(thumb) {
+                throw EngineError.blackImage
+            }
+
+            if s.autoStop, let prev = previous, ImageCompare.isSame(prev, thumb) {
+                sameStreak += 1
+                switch sameStreak {
+                case 1:
+                    // 描画が遅れているだけかもしれないので、もう少し待って撮り直す
+                    try await sleep(s.preset.validDelay)
+                case 2:
+                    // キーを取りこぼしたかもしれないので、もう一度だけ押す
+                    try await turnPage(s)
+                default:
+                    return "同じ画面が続いたため停止しました。"
+                }
+                continue
+            }
+
+            sameStreak = 0
+            previous = thumb
+
+            let name = String(format: "page-%04d.%@", capturedCount + 1, s.format.fileExtension)
+            let url = dir.appendingPathComponent(name)
+            try await Task.detached(priority: .userInitiated) {
+                try ImageWriter.write(image, to: url, format: s.format)
+            }.value
+            if capturedCount == 0 {
+                workDirectory = dir
+                pointScale = s.selection.scale
+                exportedPDF = nil
+                exportedPages = []
+                excludedPages = []
+                pageFiles = [url]
+            } else {
+                pageFiles.append(url)
+            }
+            capturedCount += 1
+
+            if let limit = s.pageLimit, capturedCount >= limit {
+                return "指定した\(limit)ページを撮影しました。"
+            }
+            if capturedCount >= Self.hardLimit {
+                return "上限の\(Self.hardLimit)ページに達したため停止しました。"
+            }
+
+            try await turnPage(s)
         }
     }
 

@@ -12,7 +12,7 @@ final class PDFExporterTests: XCTestCase {
         let landscape = try makePage(in: directory, width: 320, height: 200, format: .jpeg)
         let output = directory.appendingPathComponent("capture.pdf")
 
-        try await PDFExporter.export(pages: [portrait, landscape], scale: 2, to: output)
+        try await PDFExporter.export(pages: [portrait, landscape], scale: 2, to: .file(output))
 
         let pdf = try XCTUnwrap(CGPDFDocument(output as CFURL))
         XCTAssertEqual(pdf.numberOfPages, 2)
@@ -25,13 +25,13 @@ final class PDFExporterTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let page = try makePage(in: directory, width: 100, height: 100, format: .png)
         let output = directory.appendingPathComponent("capture.pdf")
-        try await PDFExporter.export(pages: [page], scale: 1, to: output)
+        try await PDFExporter.export(pages: [page], scale: 1, to: .file(output))
         let original = try Data(contentsOf: output)
         let corrupt = directory.appendingPathComponent("corrupt.png")
         try Data("invalid image".utf8).write(to: corrupt)
 
         do {
-            try await PDFExporter.export(pages: [page, corrupt], scale: 1, to: output)
+            try await PDFExporter.export(pages: [page, corrupt], scale: 1, to: .file(output))
             XCTFail("A partially exported PDF must not replace the original.")
         } catch PDFExportError.unreadablePage(let number, let url) {
             XCTAssertEqual(number, 2)
@@ -43,9 +43,29 @@ final class PDFExporterTests: XCTestCase {
             page.lastPathComponent, corrupt.lastPathComponent, output.lastPathComponent,
         ])
 
-        try await PDFExporter.export(pages: [page, page], scale: 1, to: output)
+        try await PDFExporter.export(pages: [page, page], scale: 1, to: .file(output))
         let replaced = try XCTUnwrap(CGPDFDocument(output as CFURL))
         XCTAssertEqual(replaced.numberOfPages, 2)
+    }
+
+    func testAutomaticExportsAtTheSameTimeUseSeparateFiles() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let page = try makePage(in: directory, width: 100, height: 100, format: .png)
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        let existing = directory.appendingPathComponent(PDFExporter.suggestedFilename(at: timestamp))
+        try await PDFExporter.export(pages: [page], scale: 1, to: .file(existing))
+        let original = try Data(contentsOf: existing)
+
+        async let first = PDFExporter.export(pages: [page, page], scale: 1, to: .datedFile(in: directory, at: timestamp))
+        async let second = PDFExporter.export(pages: [page], scale: 1, to: .datedFile(in: directory, at: timestamp))
+        let (firstURL, secondURL) = try await (first, second)
+
+        let expectedNames = Set([2, 3].map { PDFExporter.suggestedFilename(at: timestamp, sequence: $0) })
+        XCTAssertEqual(Set([firstURL.lastPathComponent, secondURL.lastPathComponent]), expectedNames)
+        XCTAssertEqual(CGPDFDocument(firstURL as CFURL)?.numberOfPages, 2)
+        XCTAssertEqual(CGPDFDocument(secondURL as CFURL)?.numberOfPages, 1)
+        XCTAssertEqual(try Data(contentsOf: existing), original)
     }
 
     func testOCRAddsSearchableText() async throws {
@@ -54,7 +74,7 @@ final class PDFExporterTests: XCTestCase {
         let page = try makePage(in: directory, width: 880, height: 230, format: .png, text: "Capture Documents")
         let output = directory.appendingPathComponent("searchable.pdf")
 
-        try await PDFExporter.export(pages: [page], scale: 1, to: output, ocr: true)
+        try await PDFExporter.export(pages: [page], scale: 1, to: .file(output), ocr: true)
 
         let document = try XCTUnwrap(PDFDocument(url: output))
         let text = try XCTUnwrap(document.page(at: 0)?.string)

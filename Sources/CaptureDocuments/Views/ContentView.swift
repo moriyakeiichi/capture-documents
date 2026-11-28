@@ -25,6 +25,8 @@ struct ContentView: View {
     @AppStorage("autoStop") private var autoStop = true
     @AppStorage("imageFormat") private var formatRaw = ImageFormat.jpeg.rawValue
     @AppStorage("ocrEnabled") private var ocrEnabled = true
+    @AppStorage("automaticPDFExport") private var automaticExportEnabled = false
+    @AppStorage("automaticPDFExportFolder") private var automaticExportPath = ""
 
     @State private var limitInput: String?
     @State private var hasScreen = Permissions.hasScreenRecording
@@ -42,6 +44,11 @@ struct ContentView: View {
     private var needsPermissions: Bool { !hasScreen || !hasAX }
     private let pageLimits = 1...CaptureEngine.hardLimit
 
+    private var automaticExportFolder: URL? {
+        guard !automaticExportPath.isEmpty else { return nil }
+        return URL(fileURLWithPath: automaticExportPath, isDirectory: true)
+    }
+
     private var validPageLimit: Int? {
         let input = (limitInput ?? String(pageLimit)).trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = input.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? input
@@ -56,6 +63,7 @@ struct ContentView: View {
         if selectedPreset == nil { return "ページ送りのプリセットを選んでください。" }
         if !autoStop && !useLimit { return "停止条件を1つ以上選んでください。" }
         if useLimit && validPageLimit == nil { return "上限は1〜\(CaptureEngine.hardLimit)ページです。" }
+        if automaticExportEnabled && automaticExportFolder == nil { return "PDFの自動保存先を選んでください。" }
         return nil
     }
 
@@ -67,8 +75,16 @@ struct ContentView: View {
                 settingsPane
                     .frame(width: 334)
                 Divider()
-                PageReviewView(engine: engine, ocrEnabled: $ocrEnabled, export: exportPDF, openPDF: openPDF)
-                    .disabled(isSelectingRegion)
+                PageReviewView(
+                    engine: engine,
+                    ocrEnabled: $ocrEnabled,
+                    automaticExportEnabled: $automaticExportEnabled,
+                    automaticExportFolder: automaticExportFolder,
+                    chooseExportFolder: chooseExportFolder,
+                    export: exportPDF,
+                    openPDF: openPDF
+                )
+                .disabled(isSelectingRegion)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -454,14 +470,40 @@ struct ContentView: View {
         refreshEnvironment()
         guard !setupLocked, captureProblem == nil,
               let region, let targetPID, let selectedPreset else { return }
+        var automaticExport: CaptureSettings.AutomaticExport?
+        if automaticExportEnabled, let folder = automaticExportFolder {
+            let files = FileManager.default
+            var isDirectory: ObjCBool = false
+            guard files.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue, files.isWritableFile(atPath: folder.path) else {
+                errorMessage = "PDFの自動保存先を利用できません。書き込み可能なフォルダを選び直してください。"
+                return
+            }
+            automaticExport = .init(folder: folder, ocr: ocrEnabled)
+        }
         engine.start(CaptureSettings(
             selection: region,
             preset: selectedPreset,
             targetPID: targetPID,
             pageLimit: useLimit ? validPageLimit : nil,
             autoStop: autoStop,
-            format: ImageFormat(rawValue: formatRaw) ?? .jpeg
+            format: ImageFormat(rawValue: formatRaw) ?? .jpeg,
+            automaticExport: automaticExport
         ))
+    }
+
+    private func chooseExportFolder() {
+        guard !setupLocked else { return }
+        let panel = NSOpenPanel()
+        panel.title = "PDFの自動保存先を選ぶ"
+        panel.prompt = "選択"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = automaticExportFolder
+        if panel.runModal() == .OK, let folder = panel.url {
+            automaticExportPath = folder.path
+        }
     }
 
     private func exportPDF() {
@@ -469,9 +511,7 @@ struct ContentView: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.canCreateDirectories = true
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        panel.nameFieldStringValue = "capture-\(formatter.string(from: Date())).pdf"
+        panel.nameFieldStringValue = PDFExporter.suggestedFilename()
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let ocr = ocrEnabled
