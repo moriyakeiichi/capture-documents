@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Darwin
 import ImageIO
 
 enum PDFExportError: LocalizedError {
@@ -89,11 +90,31 @@ enum PDFExporter {
         var sequence = 1
         while true {
             let url = directory.appendingPathComponent(suggestedFilename(at: date, sequence: sequence))
-            do {
-                try FileManager.default.moveItem(at: temporary, to: url)
-                return url
-            } catch let error as CocoaError where error.code == .fileWriteFileExists {
-                sequence += 1
+            let result = renameWithoutReplacing(temporary, to: url)
+            if result == 0 { return url }
+            guard result == EEXIST else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(result), userInfo: [NSFilePathErrorKey: url.path])
+            }
+            sequence += 1
+        }
+    }
+
+    private static func renameWithoutReplacing(_ temporary: URL, to url: URL) -> Int32 {
+        temporary.withUnsafeFileSystemRepresentation { source in
+            url.withUnsafeFileSystemRepresentation { destination in
+                guard let source, let destination else { return EINVAL }
+                if renamex_np(source, destination, UInt32(RENAME_EXCL)) == 0 { return 0 }
+                let error = errno
+                guard error == ENOTSUP else { return error }
+
+                // 排他的な名前変更に対応しない保存先では、先に新しい名前を確保する。
+                let reservation = open(destination, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR))
+                guard reservation >= 0 else { return errno }
+                defer { close(reservation) }
+                if rename(source, destination) == 0 { return 0 }
+                let renameError = errno
+                unlink(destination)
+                return renameError
             }
         }
     }

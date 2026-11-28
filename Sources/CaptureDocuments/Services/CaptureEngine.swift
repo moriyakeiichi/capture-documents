@@ -147,6 +147,7 @@ final class CaptureEngine: ObservableObject {
         let report: @Sendable (Int, Int) async -> Void = { [weak self] done, total in
             await self?.updateExportProgress(done: done, total: total)
         }
+        // Esc で撮影を中断しても、保存済みのページを書き出せるようにする。
         let url = try await Task.detached(priority: .userInitiated) {
             try await PDFExporter.export(pages: files, scale: scale, to: destination, ocr: ocr, progress: report)
         }.value
@@ -161,21 +162,24 @@ final class CaptureEngine: ObservableObject {
     private func run(_ s: CaptureSettings) async {
         defer { task = nil }
 
+        let previousDirectory = workDirectory
+        let stoppedMessage = "撮影を停止しました。"
         do {
             let message = try await capturePages(s)
-            try Task.checkCancellation()
-            phase = .finished(message)
-            if let automatic = s.automaticExport {
-                do {
-                    try await writePDF(to: .datedFile(in: automatic.folder), ocr: automatic.ocr)
-                } catch {
-                    automaticExportError = error.localizedDescription
-                }
-            }
-        } catch is CancellationError {
-            phase = .finished("撮影を停止しました。")
+            phase = .finished(Task.isCancelled ? stoppedMessage : message)
+        } catch where Task.isCancelled {
+            phase = .finished(stoppedMessage)
         } catch {
             phase = .failed(error.localizedDescription)
+            return
+        }
+
+        // 最初の1枚を保存するまでは、前回の撮影結果がプレビューに残る。
+        guard workDirectory != previousDirectory, let automatic = s.automaticExport else { return }
+        do {
+            try await writePDF(to: .datedFile(in: automatic.folder), ocr: automatic.ocr)
+        } catch {
+            automaticExportError = error.localizedDescription
         }
     }
 

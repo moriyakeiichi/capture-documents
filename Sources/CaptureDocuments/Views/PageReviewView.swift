@@ -195,9 +195,10 @@ struct PageReviewView: View {
 
     private var automaticExportControls: some View {
         HStack {
-            Toggle("撮影完了後にPDFを自動保存", isOn: $automaticExportEnabled)
+            Toggle("撮影終了後にPDFを自動保存", isOn: $automaticExportEnabled)
                 .toggleStyle(.checkbox)
                 .fixedSize(horizontal: true, vertical: false)
+                .help("Escで途中停止した場合も、今回撮影したページを保存します")
             if automaticExportEnabled {
                 Spacer(minLength: 8)
                 Button(action: chooseExportFolder) {
