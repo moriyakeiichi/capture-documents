@@ -1,8 +1,18 @@
 # ページ自動キャプチャ（CaptureDocuments）
 
-画面に表示した書類（Kindle、プレビュー、Acrobat Reader など）のページを、キー操作で自動的にめくりながら撮影し、1つのPDFにまとめる macOS アプリです。
+画面に表示した書類（Kindle、プレビュー、Acrobat Reader など）のページを、キー操作で自動的にめくりながら撮影し、1つのPDFにまとめる macOS アプリです。撮影、文字認識（OCR）、PDFの作成はMac上で行います。
 
-## できること
+## ダウンロードとインストール
+
+配布版の対象は macOS 14（Sonoma）以降の Apple Silicon Mac です。
+
+1. [GitHub Releases](https://github.com/moriyakeiichi/capture-documents/releases) から `CaptureDocuments-<バージョン>-macos-arm64.zip` をダウンロードして展開します。
+2. `CaptureDocuments.app` をアプリケーションフォルダ（`~/Applications` など）へ移して起動します。Finderでのアプリ名は「ページ自動キャプチャ」です。
+3. [撮影に必要な許可](#撮影に必要な許可)を設定し、開き直します。
+
+ZIPは簡易署名の未公証ビルドです。ダウンロード版の起動がmacOSで制限されたときは、配布元を確認してAppleの案内を参照するか、[ソースからビルド](#ソースからビルドする)してください。簡易署名の版を更新すると、撮影に必要な許可の再設定を求められる場合があります。 [Macでアプリを安全に開く方法](https://support.apple.com/ja-jp/102445)
+
+## 使い方
 
 1. 左の「範囲を選ぶ…」から、表示した書類の範囲をドラッグで囲みます。範囲の中央にあるアプリが対象に設定されます。「試し撮り」で写り具合を確認できます。
 2. ページ送りのプリセット、停止条件、撮影画像の形式を選びます。停止条件は「同じ画面が続いたら停止」と「上限ページ数を指定」を併用できます。
@@ -12,7 +22,7 @@
 
 右下の「撮影終了後にPDFを自動保存」をオンにし、保存先を選ぶと、次回から「撮影を開始」だけでPDFまで保存できます。停止条件に達したときや Esc・「撮影を停止」で止めたときに、今回撮影したページがあれば「文字認識（OCR）」の設定に従って書き出します。ファイル名には書き出し開始時の日時を使い、同名のファイルがあるときは連番を付けます。自動保存に失敗した場合は、プレビューから手動で書き出せます。
 
-最初から入っているプリセット：
+### 標準プリセット
 
 | 名前 | 送るキー | 待ち時間 |
 |---|---|---|
@@ -22,22 +32,17 @@
 | 下矢印（↓） | ↓ | 0.8秒 |
 | スペース | Space | 0.8秒 |
 
-## 必要なもの
+## ソースからビルドする
 
-- macOS 14（Sonoma）以降。Apple Silicon の Mac で開発・動作確認する想定です
-- Xcode（App Store から無料で入手）、または Command Line Tools（`xcode-select --install` で入る）
-  - Command Line Tools だけの場合、最新の SDK では SwiftUI のマクロが展開できずにビルドが失敗することがあります。`build-app.sh` はそのとき自動で古い SDK に切り替えて再ビルドします
-  - Xcode を入れておくと、開発用の証明書を作れるので、作り直しても許可が消えにくくなります（下の「署名について」）
-
-## アプリの作り方
-
-このプロジェクトのフォルダで次を実行すると、`build/CaptureDocuments.app` ができます。
+macOS 15 SDK 以降を含む Xcode（Xcode 16 以降）が必要です。次を実行すると、`build/CaptureDocuments.app` ができます。 [Xcodeの動作環境](https://developer.apple.com/xcode/system-requirements/)
 
 ```bash
+git clone https://github.com/moriyakeiichi/capture-documents.git
+cd capture-documents
 ./scripts/build-app.sh
 ```
 
-`~/Applications` に配置するには `./scripts/build-app.sh install` を実行します。Finderでは「ページ自動キャプチャ」と表示されます。
+`~/Applications` に配置するには `./scripts/build-app.sh install` を実行します。PDF書き出しとOCRのテストは `swift test` で実行できます。
 
 ### 更新時に撮影の許可を引き継ぐ
 
@@ -47,13 +52,13 @@
 
 証明書を明示的に選ぶには `CODESIGN_IDENTITY` に証明書名かフィンガープリントを指定します。意図的に別の署名へ移行する場合は `CODESIGN_ALLOW_IDENTITY_CHANGE=1` を指定してインストールし、新しい署名に対して許可を設定します。
 
-## 初回だけ必要な許可
+## 撮影に必要な許可
 
 許可が不足していると、左の撮影設定に「設定を開く…」ボタンが出ます。
 
-1. **画面収録**：システム設定 → プライバシーとセキュリティ → 画面収録とシステムオーディオ録音 → 「CaptureDocuments」をオン
-2. **アクセシビリティ**：システム設定 → プライバシーとセキュリティ → アクセシビリティ → 「CaptureDocuments」をオン
-3. アプリを一度終了して、開き直す
+1. **画面収録**は、選んだ範囲の撮影に使います。システム設定の「プライバシーとセキュリティ → 画面収録とシステムオーディオ録音」でアプリをオンにします。
+2. **アクセシビリティ**は、対象アプリへのページ送りキーの送信に使います。「プライバシーとセキュリティ → アクセシビリティ」でアプリをオンにします。
+3. アプリを一度終了して、開き直します。
 
 ## Kindle で使うときのコツ
 
@@ -85,3 +90,11 @@
 
 - クリックでページを送るプリセット
 - 撮影範囲の保存
+
+## 不具合の報告
+
+アプリのバージョン、macOSのバージョン、対象アプリと再現手順を添えてください。 [GitHub Issues](https://github.com/moriyakeiichi/capture-documents/issues)
+
+## ライセンス
+
+ソースコードと配布アプリは [MITライセンス](LICENSE)で公開します。ライセンス文はアプリ内の `Contents/Resources/LICENSE` にも同梱しています。

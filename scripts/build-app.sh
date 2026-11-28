@@ -52,6 +52,7 @@ STAGED_APP="$STAGING/${APP_NAME}.app"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 cp -X "$BIN_DIR/$APP_NAME" "$STAGED_APP/Contents/MacOS/$APP_NAME"
 cp -X Resources/Info.plist "$STAGED_APP/Contents/Info.plist"
+cp -X LICENSE "$STAGED_APP/Contents/Resources/LICENSE"
 
 ICONSET="$STAGING/AppIcon.iconset"
 mkdir "$ICONSET"
